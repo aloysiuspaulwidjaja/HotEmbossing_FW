@@ -1,0 +1,14 @@
+phase,ref_force_N,raw_hx_delta
+loading,0.0,0
+loading,200.0,-10000
+loading,500.0,-25000
+loading,800.0,-40000
+loading,1100.0,-55000
+loading,1400.0,-70000
+loading,1550.0,-77500
+unloading,1400.0,-70100
+unloading,1100.0,-55150
+unloading,800.0,-40120
+unloading,500.0,-25080
+unloading,200.0,-10040
+unloading,0.0,-20
