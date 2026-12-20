@@ -1,0 +1,316 @@
+#pragma once
+
+#include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <math.h>
+#include <string.h>
+
+#include "hw_config.h"
+
+namespace prod {
+
+// =============================================================================
+// 1. Network, Task & Watchdog Configuration
+// =============================================================================
+constexpr const char* AP_SSID = "HotEmboss-AP";
+constexpr const char* AP_PASS = "embossmicrofluidic";
+constexpr uint8_t     AP_IP_A = 192;
+constexpr uint8_t     AP_IP_B = 168;
+constexpr uint8_t     AP_IP_C = 4;
+constexpr uint8_t     AP_IP_D = 1;
+
+constexpr uint32_t WDT_TIMEOUT_S       = 5UL;
+constexpr uint32_t CTRL_TASK_STACK     = 8192UL;
+constexpr uint32_t WEB_TASK_STACK      = 8192UL;
+constexpr UBaseType_t CTRL_TASK_PRIO   = 2;
+constexpr UBaseType_t WEB_TASK_PRIO    = 1;
+constexpr uint32_t CTRL_LOOP_PERIOD_MS = 5UL;
+constexpr uint32_t TELEM_PERIOD_MS     = 250UL;   // 4 Hz (within 2-5 Hz spec)
+constexpr uint32_t SERIAL_CSV_MS       = 1000UL;  // 1 Hz USB Serial CSV
+constexpr uint32_t WS_CLEANUP_MS       = 1000UL;
+
+// =============================================================================
+// 2. Mechanical & Process Defaults (SPEC.md)
+// =============================================================================
+constexpr float MOLD_AREA_MM2             = 700.0f;  // 35 mm x 20 mm
+constexpr float DEFAULT_EMBOSS_TEMP_C     = 130.0f;
+constexpr float DEFAULT_DEMOLD_TEMP_C     = 80.0f;
+constexpr float DEFAULT_TARGET_FORCE_N    = 1400.0f; // 2.0 MPa on 700 mm^2
+
+constexpr float MIN_RECIPE_TEMP_C         = 25.0f;
+constexpr float MAX_RECIPE_TEMP_C         = 160.0f;
+constexpr float MIN_TARGET_FORCE_N        = 100.0f;
+constexpr float MAX_TARGET_FORCE_N        = 1900.0f;
+
+constexpr uint32_t DEFAULT_SOAK_S         = 60UL;
+constexpr uint32_t DEFAULT_EMBOSS_MIN_S   = 30UL;
+constexpr uint32_t DEFAULT_EMBOSS_MAX_S   = 300UL;
+constexpr uint32_t DEFAULT_EMBOSS_FIXED_S = 180UL;
+constexpr uint32_t DEFAULT_RELAX_MIN_S    = 30UL;
+constexpr uint32_t DEFAULT_RELAX_MAX_S    = 300UL;
+constexpr uint32_t DEFAULT_RELAX_FIXED_S  = 120UL;
+
+constexpr float DEFAULT_DXDT_THRESH_MM_S  = 0.002f;
+constexpr float DEFAULT_DFDT_THRESH_N_S   = 1.5f;
+
+// =============================================================================
+// 3. Thermal PID & Safety Thresholds (SPEC.md)
+// =============================================================================
+constexpr uint32_t PID_UPDATE_MS          = 1000UL;
+constexpr float    PID_INTEGRAL_BAND_C    = 15.0f;
+constexpr float    PID_DERIV_LPF_ALPHA    = 0.30f;
+
+constexpr float    PREHEAT_STABLE_BAND_C  = 1.0f;
+constexpr uint32_t PREHEAT_STABLE_MS      = 5000UL;
+constexpr uint32_t PREHEAT_TIMEOUT_MS     = 900000UL;   // 15 min
+constexpr uint32_t COOLING_TIMEOUT_MS     = 1800000UL;  // 30 min
+
+constexpr float    RUNAWAY_ERR_C          = 5.0f;
+constexpr float    RUNAWAY_MIN_PWM_PCT    = 60.0f;
+constexpr uint32_t RUNAWAY_WINDOW_MS      = 45000UL;    // 45 s
+constexpr float    RUNAWAY_MIN_RISE_C     = 2.0f;
+
+constexpr float    CLEAR_FAULT_MAX_TEMP_C = 160.0f;
+
+// =============================================================================
+// 4. HX711, Force Control & Overload Guards (SPEC.md)
+// =============================================================================
+constexpr float    FORCE_EMA_ALPHA          = 0.2f;
+constexpr float    FORCE_CONTACT_N          = 50.0f;
+constexpr float    FORCE_SOAK_BAND_N        = 15.0f;   // 50 +/- 15 N
+constexpr float    FORCE_EMBOSS_BAND_N      = 20.0f;   // target +/- 20 N
+constexpr float    FORCE_IDLE_JOG_STOP_N    = 100.0f;
+constexpr float    FORCE_OVERLOAD_N         = 1960.0f;
+constexpr uint8_t  FORCE_OVERLOAD_CONSEC    = 2;
+constexpr float    OVERLOAD_RETRACT_MM      = 5.0f;
+constexpr float    OVERLOAD_RETRACT_SPEED_MM_S = 2.0f;
+
+constexpr uint32_t HX711_WATCHDOG_MS        = 1000UL;
+constexpr uint8_t  AUTO_TARE_SAMPLES        = 10;
+constexpr uint32_t AUTO_TARE_TIMEOUT_MS     = 2000UL;
+
+// =============================================================================
+// 5. Motion Speeds & Viscoelastic Timing (SPEC.md)
+// =============================================================================
+constexpr float    APPROACH_SPEED_MM_S      = 1.0f;
+constexpr float    SOAK_FORCE_SPEED_MM_S    = 0.05f;
+constexpr float    EMBOSS_SPEED_FAST_MM_S   = 0.1f;    // |err| > 200 N
+constexpr float    EMBOSS_SPEED_MED_MM_S    = 0.03f;   // 50 - 200 N
+constexpr float    EMBOSS_SPEED_SLOW_MM_S   = 0.01f;   // |err| < 50 N
+
+constexpr float    PEEL_DIST_MM             = 2.0f;
+constexpr float    PEEL_SLOW_SPEED_MM_S     = 0.1f;
+constexpr float    PEEL_FAST_SPEED_MM_S     = 2.0f;
+
+constexpr float    REGRESSION_WINDOW_S      = 10.0f;
+constexpr uint32_t REGRESSION_SAMPLE_MS     = 100UL;   // 10 Hz position fallback
+constexpr uint32_t ADAPTIVE_STABLE_MS       = 5000UL;
+
+// =============================================================================
+// 6. Enums
+// =============================================================================
+enum FsmState : uint8_t {
+  STATE_IDLE = 0,
+  STATE_HOMING,
+  STATE_PREHEAT,
+  STATE_AUTO_TARE,
+  STATE_APPROACH,
+  STATE_SOAK,
+  STATE_EMBOSS,
+  STATE_STRESS_RELAX,
+  STATE_COOLING,
+  STATE_DEMOLD_PEEL,
+  STATE_DONE,
+  STATE_FAULT
+};
+
+inline const char* fsmStateToStr(FsmState s) {
+  switch (s) {
+    case STATE_IDLE:         return "IDLE";
+    case STATE_HOMING:       return "HOMING";
+    case STATE_PREHEAT:      return "PREHEAT";
+    case STATE_AUTO_TARE:    return "AUTO_TARE";
+    case STATE_APPROACH:     return "APPROACH";
+    case STATE_SOAK:         return "SOAK";
+    case STATE_EMBOSS:       return "EMBOSS";
+    case STATE_STRESS_RELAX: return "STRESS_RELAX";
+    case STATE_COOLING:      return "COOLING";
+    case STATE_DEMOLD_PEEL:  return "DEMOLD_PEEL";
+    case STATE_DONE:         return "DONE";
+    case STATE_FAULT:        return "FAULT";
+    default:                 return "UNKNOWN";
+  }
+}
+
+enum FaultCode : uint8_t {
+  FAULT_NONE = 0,
+  FAULT_MANUAL_ESTOP,
+  FAULT_FORCE_OVERLOAD,
+  FAULT_THERM_SENSOR,
+  FAULT_OVERTEMP,
+  FAULT_THERMAL_RUNAWAY,
+  FAULT_PREHEAT_TIMEOUT,
+  FAULT_COOLING_TIMEOUT,
+  FAULT_HX711_TIMEOUT,
+  FAULT_AUTO_TARE_TIMEOUT,
+  FAULT_HOMING_FAILED,
+  FAULT_MAX_TRAVEL,
+  FAULT_STEPPER_INIT
+};
+
+inline const char* faultCodeToStr(FaultCode f) {
+  switch (f) {
+    case FAULT_NONE:              return "NONE";
+    case FAULT_MANUAL_ESTOP:      return "MANUAL_ESTOP";
+    case FAULT_FORCE_OVERLOAD:    return "FORCE_OVERLOAD";
+    case FAULT_THERM_SENSOR:      return "THERM_SENSOR";
+    case FAULT_OVERTEMP:          return "OVERTEMP";
+    case FAULT_THERMAL_RUNAWAY:   return "THERMAL_RUNAWAY";
+    case FAULT_PREHEAT_TIMEOUT:   return "PREHEAT_TIMEOUT";
+    case FAULT_COOLING_TIMEOUT:   return "COOLING_TIMEOUT";
+    case FAULT_HX711_TIMEOUT:     return "HX711_TIMEOUT";
+    case FAULT_AUTO_TARE_TIMEOUT: return "AUTO_TARE_TIMEOUT";
+    case FAULT_HOMING_FAILED:     return "HOMING_FAILED";
+    case FAULT_MAX_TRAVEL:        return "MAX_TRAVEL";
+    case FAULT_STEPPER_INIT:      return "STEPPER_INIT";
+    default:                      return "UNKNOWN";
+  }
+}
+
+enum ProcessMode : uint8_t {
+  MODE_ADAPTIVE = 0,
+  MODE_FIXED    = 1
+};
+
+enum CoolingMode : uint8_t {
+  COOL_POSITION_LOCK = 0,
+  COOL_HOLD_PACKING  = 1
+};
+
+enum CmdType : uint8_t {
+  CMD_NONE = 0,
+  CMD_ESTOP,
+  CMD_CLEAR_FAULT,
+  CMD_START_CYCLE,
+  CMD_SET_RECIPE,
+  CMD_ACK_DONE,
+  CMD_HOME,
+  CMD_PREHEAT_ONLY,
+  CMD_STOP_HEATERS,
+  CMD_SET_FAN,
+  CMD_MANUAL_TARE,
+  CMD_JOG
+};
+
+// =============================================================================
+// 7. POD Data Structures & FreeRTOS Queues
+// =============================================================================
+struct Recipe {
+  float    embossTempC;
+  float    demoldTempC;
+  float    targetForceN;
+  uint8_t  processMode;   // ProcessMode
+  uint8_t  coolingMode;   // CoolingMode
+  uint32_t soakTimeS;
+  uint32_t embossMinS;
+  uint32_t embossMaxS;
+  uint32_t embossFixedS;
+  uint32_t relaxMinS;
+  uint32_t relaxMaxS;
+  uint32_t relaxFixedS;
+  float    dxdtThreshMmS;
+  float    dFdtThreshNS;
+};
+
+inline Recipe makeDefaultRecipe() {
+  Recipe r{};
+  r.embossTempC   = DEFAULT_EMBOSS_TEMP_C;
+  r.demoldTempC   = DEFAULT_DEMOLD_TEMP_C;
+  r.targetForceN  = DEFAULT_TARGET_FORCE_N;
+  r.processMode   = MODE_ADAPTIVE;
+  r.coolingMode   = COOL_POSITION_LOCK;
+  r.soakTimeS     = DEFAULT_SOAK_S;
+  r.embossMinS    = DEFAULT_EMBOSS_MIN_S;
+  r.embossMaxS    = DEFAULT_EMBOSS_MAX_S;
+  r.embossFixedS  = DEFAULT_EMBOSS_FIXED_S;
+  r.relaxMinS     = DEFAULT_RELAX_MIN_S;
+  r.relaxMaxS     = DEFAULT_RELAX_MAX_S;
+  r.relaxFixedS   = DEFAULT_RELAX_FIXED_S;
+  r.dxdtThreshMmS = DEFAULT_DXDT_THRESH_MM_S;
+  r.dFdtThreshNS  = DEFAULT_DFDT_THRESH_N_S;
+  return r;
+}
+
+inline float clampF(float v, float lo, float hi) {
+  if (!isfinite(v)) return lo;
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+inline uint32_t clampU32(uint32_t v, uint32_t lo, uint32_t hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+inline void sanitizeRecipe(Recipe& r) {
+  r.embossTempC = clampF(r.embossTempC, MIN_RECIPE_TEMP_C, MAX_RECIPE_TEMP_C);
+  r.demoldTempC = clampF(r.demoldTempC, MIN_RECIPE_TEMP_C, r.embossTempC);
+  r.targetForceN = clampF(r.targetForceN, MIN_TARGET_FORCE_N, MAX_TARGET_FORCE_N);
+  r.processMode = (r.processMode == MODE_FIXED) ? MODE_FIXED : MODE_ADAPTIVE;
+  r.coolingMode = (r.coolingMode == COOL_HOLD_PACKING) ? COOL_HOLD_PACKING : COOL_POSITION_LOCK;
+  r.soakTimeS = clampU32(r.soakTimeS, 0UL, 1800UL);
+  r.embossMinS = clampU32(r.embossMinS, 5UL, 1800UL);
+  r.embossMaxS = clampU32(r.embossMaxS, r.embossMinS, 3600UL);
+  r.embossFixedS = clampU32(r.embossFixedS, 5UL, 3600UL);
+  r.relaxMinS = clampU32(r.relaxMinS, 5UL, 1800UL);
+  r.relaxMaxS = clampU32(r.relaxMaxS, r.relaxMinS, 3600UL);
+  r.relaxFixedS = clampU32(r.relaxFixedS, 5UL, 3600UL);
+  r.dxdtThreshMmS = clampF(r.dxdtThreshMmS, 0.0001f, 0.5f);
+  r.dFdtThreshNS = clampF(r.dFdtThreshNS, 0.05f, 100.0f);
+}
+
+struct ControlCommand {
+  CmdType type;
+  Recipe  recipe;
+  float   argFloat;
+  bool    argBool;
+};
+
+struct TelemetryPacket {
+  uint32_t  uptimeMs;
+  float     cycleTimeS;
+  uint32_t  stateElapsedS;
+  FsmState  state;
+  FaultCode faultCode;
+  char      statusMsg[96];
+  float     topTempC;
+  float     botTempC;
+  float     topMv;
+  float     botMv;
+  float     pwmTopPct;
+  float     pwmBotPct;
+  float     forceN;
+  float     forceMedianN;
+  float     pressureMPa;
+  float     posMm;
+  float     dxdtMmS;
+  float     dFdtNS;
+  bool      fanOn;
+  bool      limitTrig;
+  bool      isHomed;
+  bool      hxReady;
+  bool      hxCalibrated;
+  bool      manualPreheat;
+  bool      manualTareBusy;
+  bool      stepperRunning;
+  bool      embossHoldActive;
+  Recipe    recipe;
+};
+
+extern QueueHandle_t g_cmdQueue;
+extern QueueHandle_t g_telemQueue;
+
+}  // namespace prod

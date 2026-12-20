@@ -1,0 +1,25 @@
+[ERR] Unknown command 'STARATUS'. Send HELP for commands.
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=340 cstop=50000 Top=2841.9 mV/24.47 C Bot=2913.1 mV/17.48 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=LOW(TRIG) hx_delta=497 cstop=50000 Top=2842.0 mV/24.47 C Bot=2913.2 mV/17.55 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=339 cstop=50000 Top=2843.2 mV/24.41 C Bot=2913.2 mV/17.46 C HT=0% HB=0% FAN=0
+[ERR] Unknown command 'ATARE'. Send HELP for commands.
+[HX711] Tared (10-sample avg). New offset = 419
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=109 cstop=50000 Top=2847.6 mV/23.96 C Bot=2914.8 mV/17.31 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=251 cstop=50000 Top=2901.9 mV/18.64 C Bot=2932.5 mV/15.29 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=179 cstop=50000 Top=2902.1 mV/18.64 C Bot=2932.8 mV/15.28 C HT=0% HB=0% FAN=0
+[HX711] Tared (10-sample avg). New offset = 626
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=37 cstop=50000 Top=2903.0 mV/18.57 C Bot=2932.2 mV/15.30 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=76 cstop=50000 Top=2902.4 mV/18.59 C Bot=2932.0 mV/15.29 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=94 cstop=50000 Top=2902.9 mV/18.60 C Bot=2931.8 mV/15.30 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=-51246 cstop=50000 Top=2903.3 mV/18.57 C Bot=2931.9 mV/15.25 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=-81 cstop=50000 Top=2903.4 mV/18.57 C Bot=2932.0 mV/15.30 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=-134 cstop=50000 Top=2901.7 mV/18.63 C Bot=2931.4 mV/15.35 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=-113 cstop=50000 Top=2902.4 mV/18.62 C Bot=2931.8 mV/15.34 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=225 cstop=50000 Top=2902.9 mV/18.62 C Bot=2932.4 mV/15.34 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=-23 cstop=50000 Top=2902.7 mV/18.60 C Bot=2932.3 mV/15.33 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=-50176 cstop=50000 Top=2902.7 mV/18.60 C Bot=2931.1 mV/15.34 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=-48381 cstop=50000 Top=2903.0 mV/18.53 C Bot=2931.2 mV/15.37 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=-47413 cstop=50000 Top=2903.5 mV/18.53 C Bot=2931.3 mV/15.36 C HT=0% HB=0% FAN=0
+[ERR] Unknown command 'STATUAAS'. Send HELP for commands.
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=-81150 cstop=50000 Top=2903.9 mV/18.48 C Bot=2931.3 mV/15.41 C HT=0% HB=0% FAN=0
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=-61760 cstop=50000 Top=2904.0 mV/18.48 C Bot=2930.6 mV/15.45 C HT=0% HB=0% FAN=0

@@ -1,0 +1,7 @@
+[ERR] Unknown command 'TATUSTATUS'. Send HELP for commands.
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=-131494 cstop=50000 Top=2972.0 mV/10.27 C Bot=2973.8 mV/9.88 C HT=0% HB=0% FAN=0
+[ERR] Unknown command 'STAUTUS'. Send HELP for commands.
+[STATUS] state=IDLE pos=0 steps (0.000 mm) dirHighDown=1 lim=HIGH(OPEN) hx_delta=-131629 cstop=50000 Top=2971.7 mV/10.11 C Bot=2973.7 mV/9.78 C HT=0% HB=0% FAN=0
+[FAN] OFF
+[FAN] ON
+[FAN] OFF
