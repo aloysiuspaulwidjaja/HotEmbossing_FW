@@ -193,6 +193,14 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   .field input:disabled, .field select:disabled { opacity: 0.45; }
+  .field.dimmed { opacity: 0.4; pointer-events: none; }
+  .btn-unsaved {
+    border-color: var(--accent);
+    color: #e0f2fe;
+    background: #0c4a6e;
+    box-shadow: 0 0 10px rgba(56,189,248,0.45);
+  }
+  .btn-unsaved:hover:not(:disabled) { background: #075985; border-color: #7dd3fc; }
   .seg-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 10px 0; }
   .seg { display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
   .seg button { flex: 1; border: none; border-radius: 0; padding: 7px 6px; background: #121922; color: var(--muted); font-size: 12px; }
@@ -221,7 +229,7 @@
   <div class="hdr-mid">
     <span id="stateBadge" class="state-badge state-IDLE">IDLE</span>
     <span id="cycleTimer" class="timer-pill">Cycle: 0.0 s</span>
-    <span id="stageTimer" class="timer-pill">Stage: 0 s</span>
+    <span id="stageTimer" class="timer-pill">Stage: --</span>
   </div>
   <div class="hdr-actions">
     <button id="btnAckDone" class="btn-green hidden" onclick="sendCmd({cmd:'ack_done'})">Return to IDLE</button>
@@ -339,6 +347,7 @@
             <button id="btnCoolLock" type="button" class="active" onclick="setCool(0)">Position Lock</button>
             <button id="btnCoolPack" type="button" onclick="setCool(1)">Hold Packing Force</button>
           </div>
+          <div id="coolHint" class="small-note" style="margin-top:4px;">Locks Z-axis during cooling (lower residual stress, easier demold).</div>
         </div>
       </div>
 
@@ -434,11 +443,24 @@
   let ws = null;
   let reconnectTimer = null;
   let recipeSynced = false;
+  let recipeDirty = false;
   let curMode = 0;
   let curCool = 0;
   let lastState = "IDLE";
   let lastTelem = null;
   let lastCsvLogMs = 0;
+
+  const ADAPT_ONLY_IDS = ["inEMin","inEMax","inRMin","inRMax","inDxdt","inDfdt"];
+  const FIXED_ONLY_IDS = ["inEFix","inRFix"];
+  const ALWAYS_RECIPE_IDS = [
+    "inEmbossC","inDemoldC","inForceN","inSoakS",
+    "btnModeAdapt","btnModeFixed","btnCoolLock","btnCoolPack","btnSaveRecipe"
+  ];
+  const ALL_RECIPE_INPUT_IDS = [
+    "inEmbossC","inDemoldC","inForceN","inSoakS",
+    "inEMin","inEMax","inEFix","inRMin","inRMax","inRFix",
+    "inDxdt","inDfdt"
+  ];
 
   const plotBuf = [];
   const csvRows = [];
@@ -461,16 +483,49 @@
   }
   window.updateTargetMpa = updateTargetMpa;
 
-  window.setMode = function(m) {
-    curMode = m;
-    $("btnModeAdapt").classList.toggle("active", m === 0);
-    $("btnModeFixed").classList.toggle("active", m === 1);
+  function setRecipeDirty(dirty) {
+    recipeDirty = !!dirty;
+    const btn = $("btnSaveRecipe");
+    btn.classList.toggle("btn-unsaved", recipeDirty);
+    btn.textContent = recipeDirty ? "Save Recipe *" : "Save Recipe";
+  }
+
+  function updateRecipeFieldStates(canEditRecipe) {
+    const editable = (canEditRecipe !== undefined)
+      ? canEditRecipe
+      : (lastState === "IDLE" || lastState === "DONE");
+
+    ALWAYS_RECIPE_IDS.forEach((id) => { $(id).disabled = !editable; });
+
+    const isAdapt = (curMode === 0);
+    ADAPT_ONLY_IDS.forEach((id) => {
+      const el = $(id);
+      el.disabled = !(editable && isAdapt);
+      if (el.parentElement) el.parentElement.classList.toggle("dimmed", !isAdapt);
+    });
+    FIXED_ONLY_IDS.forEach((id) => {
+      const el = $(id);
+      el.disabled = !(editable && !isAdapt);
+      if (el.parentElement) el.parentElement.classList.toggle("dimmed", isAdapt);
+    });
+  }
+
+  window.setMode = function(m, fromUser = true) {
+    curMode = m ? 1 : 0;
+    $("btnModeAdapt").classList.toggle("active", curMode === 0);
+    $("btnModeFixed").classList.toggle("active", curMode === 1);
+    updateRecipeFieldStates();
+    if (fromUser) setRecipeDirty(true);
   };
 
-  window.setCool = function(c) {
-    curCool = c;
-    $("btnCoolLock").classList.toggle("active", c === 0);
-    $("btnCoolPack").classList.toggle("active", c === 1);
+  window.setCool = function(c, fromUser = true) {
+    curCool = c ? 1 : 0;
+    $("btnCoolLock").classList.toggle("active", curCool === 0);
+    $("btnCoolPack").classList.toggle("active", curCool === 1);
+    $("coolHint").textContent = (curCool === 0)
+      ? "Locks Z-axis during cooling (lower residual stress, easier demold)."
+      : "Micro-steps downward during cooling to compensate PMMA shrinkage.";
+    if (fromUser) setRecipeDirty(true);
   };
 
   function collectRecipe() {
@@ -506,9 +561,11 @@
     $("inRFix").value    = r.r_fix;
     $("inDxdt").value    = r.dxdt_th;
     $("inDfdt").value    = r.dfdt_th;
-    setMode(r.mode ? 1 : 0);
-    setCool(r.cool ? 1 : 0);
+    setMode(r.mode ? 1 : 0, false);
+    setCool(r.cool ? 1 : 0, false);
     updateTargetMpa();
+    setRecipeDirty(false);
+    updateRecipeFieldStates();
   }
 
   window.sendCmd = function(obj) {
@@ -523,11 +580,13 @@
   window.saveRecipe = function() {
     const msg = Object.assign({ cmd: "set_recipe" }, collectRecipe());
     sendCmd(msg);
+    setRecipeDirty(false);
   };
 
   window.startCycle = function() {
     const msg = Object.assign({ cmd: "start_cycle" }, collectRecipe());
     sendCmd(msg);
+    setRecipeDirty(false);
   };
 
   window.clearPlot = function() {
@@ -569,12 +628,7 @@
     const canEditRecipe = isIdle || isDone;
     const canTare = (isIdle || st === "PREHEAT") && !t.moving && !t.tare_busy;
 
-    const recipeInputs = [
-      "inEmbossC","inDemoldC","inForceN","inSoakS",
-      "inEMin","inEMax","inEFix","inRMin","inRMax","inRFix",
-      "inDxdt","inDfdt","btnModeAdapt","btnModeFixed","btnCoolLock","btnCoolPack","btnSaveRecipe"
-    ];
-    recipeInputs.forEach((id) => { $(id).disabled = !canEditRecipe; });
+    updateRecipeFieldStates(canEditRecipe);
     $("btnStartCycle").disabled = !canEditRecipe || !t.hx_cal;
     $("btnClearFault").disabled = !isFault;
     $("btnAckDone").classList.toggle("hidden", !isDone);
@@ -607,7 +661,7 @@
     badge.textContent = t.state;
     badge.className = "state-badge state-" + t.state;
     $("cycleTimer").textContent = "Cycle: " + Number(t.cycle_s).toFixed(1) + " s";
-    $("stageTimer").textContent = "Stage: " + t.stage_s + " s";
+    $("stageTimer").textContent = (t.state === "IDLE") ? "Stage: --" : ("Stage: " + t.stage_s + " s");
 
     // Banners
     $("calBanner").classList.toggle("hidden", !!t.hx_cal);
@@ -711,8 +765,8 @@
     ctx.fillStyle = "#0d1218";
     ctx.fillRect(0, 0, w, h);
 
-    const tMin = 0, tMax = 180;
-    const fMin = -100, fMax = 2100;
+    const tMin = 0, tMax = 200;
+    const fMin = 0, fMax = 2000;
 
     const yTemp = (c) => padT + ph - ((Math.max(tMin, Math.min(tMax, c)) - tMin) / (tMax - tMin)) * ph;
     const yForce = (f) => padT + ph - ((Math.max(fMin, Math.min(fMax, f)) - fMin) / (fMax - fMin)) * ph;
@@ -720,7 +774,7 @@
     // Horizontal grid & dual axis labels
     ctx.lineWidth = 1;
     ctx.font = "11px ui-monospace, monospace";
-    const steps = 6;
+    const steps = 5;
     for (let i = 0; i <= steps; i++) {
       const y = padT + (ph * i) / steps;
       ctx.strokeStyle = "#1d2734";
@@ -832,6 +886,14 @@
       reconnectTimer = setTimeout(connectWs, 1500);
     }
   }
+
+  ALL_RECIPE_INPUT_IDS.forEach((id) => {
+    const el = $(id);
+    el.addEventListener("input", () => setRecipeDirty(true));
+    el.addEventListener("change", () => setRecipeDirty(true));
+  });
+  updateRecipeFieldStates(true);
+  setRecipeDirty(false);
 
   window.addEventListener("resize", drawChart);
   drawChart();
