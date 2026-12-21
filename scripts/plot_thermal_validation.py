@@ -196,10 +196,10 @@ def plot_validation(
     configure_journal_style()
 
     # Colorblind-safe Okabe-Ito palette
-    c_top = "#D55E00"   # Vermilion
-    c_bot = "#0072B2"   # Blue
-    c_sp = "#B91C1C"    # Setpoint crimson
-    c_dem = "#0F766E"   # Demold teal
+    c_top = "#0072B2"   # Blue
+    c_bot = "#D55E00"   # Vermilion
+    c_sp = "#333333"    # Setpoint dark gray
+    c_dem = "#B91C1C"   # Demold crimson
     c_div = "#64748B"   # Phase divider slate
     c_sym = "#475569"   # Symmetry trace dark slate
 
@@ -240,8 +240,8 @@ def plot_validation(
 
     l_sp = ax_a.axhline(sp, color=c_sp, linestyle="--", linewidth=0.95, alpha=0.85, label=f"Setpoint ({sp:.0f} °C)", zorder=2)
     l_dem = ax_a.axhline(dem, color=c_dem, linestyle="-.", linewidth=0.9, alpha=0.85, label=f"Demold ({dem:.0f} °C)", zorder=2)
-    (l_top,) = ax_a.plot(t_min, df["top_C"], color=c_top, linewidth=1.45, label="Top Platen", zorder=3)
-    (l_bot,) = ax_a.plot(t_min, df["bot_C"], color=c_bot, linewidth=1.45, label="Bottom Platen", zorder=3)
+    (l_top,) = ax_a.plot(t_min, df["top_C"], color=c_top, linewidth=1.45, label="Top Platen", zorder=3, alpha=0.75)
+    (l_bot,) = ax_a.plot(t_min, df["bot_C"], color=c_bot, linewidth=1.45, label="Bottom Platen", zorder=3, alpha=0.75)
 
     # Subtle highlight box for steady-state region shown in (b)
     ss_rect = Rectangle(
@@ -298,8 +298,8 @@ def plot_validation(
 
     ax_b.axhspan(sp - 0.5, sp + 0.5, color="#10B981", alpha=0.13, label="±0.5 °C Band", zorder=0)
     ax_b.axhline(sp, color=c_sp, linestyle="--", linewidth=0.9, alpha=0.85, zorder=1)
-    ax_b.plot(t_ss, df.loc[ss_mask, "top_C"], color=c_top, linewidth=1.2, zorder=3)
-    ax_b.plot(t_ss, df.loc[ss_mask, "bot_C"], color=c_bot, linewidth=1.2, zorder=3)
+    ax_b.plot(t_ss, df.loc[ss_mask, "top_C"], color=c_top, linewidth=1.2, zorder=3, alpha=0.75)
+    ax_b.plot(t_ss, df.loc[ss_mask, "bot_C"], color=c_bot, linewidth=1.2, zorder=3, alpha=0.75)
 
     ax_b.text(
         0.03, 0.94,
@@ -321,8 +321,8 @@ def plot_validation(
     # =========================================================================
     # PANEL (c): Heater PWM Duty Cycle
     # =========================================================================
-    ax_c.plot(t_min, df["pwm_top"], color=c_top, linewidth=1.05, alpha=0.88)
-    ax_c.plot(t_min, df["pwm_bot"], color=c_bot, linewidth=1.05, alpha=0.88)
+    ax_c.plot(t_min, df["pwm_top"], color=c_top, linewidth=1.05, alpha=0.5)
+    ax_c.plot(t_min, df["pwm_bot"], color=c_bot, linewidth=1.05, alpha=0.5)
 
     ax_c.text(
         t_end_m + 1.2, 54.0,
