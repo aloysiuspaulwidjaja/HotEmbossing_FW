@@ -2,7 +2,7 @@
 CLOSED-LOOP THERMAL VALIDATION & ACTIVE COOLING LOG — NOTES
 ================================================================
 Date / Time        : 2026-12-21, 15:25 - 16:00 WIB
-Location           : Sampoerna University Mechatronics Lab
+Location           : Sampoerna University Mechanical Engineering Lab
 Dataset File       : logs/thermal_validation_130C.csv
 Firmware           : HotEmbossing_FW (env:production, ESP32 Core 2.0.17)
 Firmware Commit    : be36337
@@ -38,3 +38,22 @@ V_bus (Active Cooling, Fans ON, 0% PWM): 23.98 V
 3. Stop Heaters -> immediate Fan ON -> continuous active cooling down to < 45.0 C.
 4. Export lossless 1 Hz CSV directly from ESP32 (/api/history.csv) before powering down.
 5. Notes / Anomalies: None
+
+--- KEY VALIDATED METRICS & INSIGHTS ---
+Dataset Integrity  : 2,072 samples (0.0 -> 2077.1 s / 34.62 min), 1.000 s median dt, 0 gaps > 1.5 s
+Linear Ramp (50-120 C): Top 20.83 C/min (0.347 C/s) | Bot 20.53 C/min (0.342 C/s)
+First Reach 130.0 C: Top 5.21 min (312.9 s) | Bot 5.42 min (325.0 s)
+Peak Overshoot     : Top +4.52 C (3.97%) | Bot +4.65 C (4.10%)
+Settling (+/-1.0 C): Top 7.97 min (478.4 s) | Bot 8.12 min (487.4 s)
+5-min Steady State : Top 129.99 +/- 0.16 C (RMSE 0.16 C; 98.7% within +/-0.5 C, 100% within +/-1.0 C)
+                   : Bot 129.99 +/- 0.17 C (RMSE 0.17 C; 97.7% within +/-0.5 C, 100% within +/-1.0 C)
+Inter-Platen |dT|  : Mean 0.11 C (signed -0.01 C, SD 0.16 C, max 0.80 C)
+Steady-State Power : Top 20.8 W (26.1% PWM) | Bot 21.4 W (26.8% PWM) | Total 42.2 W (26.4% of 159.7 W max)
+Total Heat Energy  : 76.0 kJ (21.11 Wh) over 15.61 min ramp + hold
+Active Cool -> 80 C: Top 3.84 min (12.97 C/min) | Bot 5.11 min (9.75 C/min) — Both demold-ready in 5.11 min
+Active Cool -> 45 C: Top 8.81 min (9.63 C/min)  | Bot 11.75 min (7.22 C/min)
+Engineering Notes  :
+  - Zero measurable 24 V bus sag (23.98 V across all states).
+  - Bottom platen cools 1.33x slower than top (76.2 s lag to 80 C); bottom platen governs demold-readiness timing.
+  - Cold baseline reads ~16.4 C vs ~23 C ambient due to ESP32 11 dB ADC upper non-linearity (>2800 mV
+    at <50 C); divider operates in its linear region at 80 C and 130 C process temperatures.
