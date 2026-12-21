@@ -1,0 +1,40 @@
+================================================================
+CLOSED-LOOP THERMAL VALIDATION & ACTIVE COOLING LOG — NOTES
+================================================================
+Date / Time        : 2026-12-21, 15:25 - 16:00 WIB
+Location           : Sampoerna University Mechatronics Lab
+Dataset File       : logs/thermal_validation_130C.csv
+Firmware           : HotEmbossing_FW (env:production, ESP32 Core 2.0.17)
+Firmware Commit    : be36337
+Logging Interface  : ESP32 on-board 1 Hz RAM ring buffer (/api/history.csv), monitored via HotEmboss-AP (http://192.168.4.1)
+
+--- HARDWARE & CONTROL CONFIGURATION ---
+Power Supply       : Mean Well LRS-350-24 (24 V, 350 W / 14.6 A)
+Heaters            : 2x 24 V 40 W parallel cartridge heaters per platen (160 W nominal total)
+Heater Drivers     : 2x LR7843 opto-isolated MOSFETs (200 Hz, 10-bit LEDC PWM)
+Temperature Sense  : 100k NTC thermistors (R0 = 100k, Beta = 3950 K, 10k pull-up, V_RAIL_MV = 3120 mV)
+Cooling Actuators  : 2x parallel 5015 24 V blowers via D4184 MOSFET (GPIO 33, 100% ON during cooling)
+TOP PID Gains      : Kp = 8.2823, Ki = 0.38763, Kd = 116.7966
+BOT PID Gains      : Kp = 9.2840, Ki = 0.39931, Kd = 142.4633
+
+--- TEST BOUNDARY CONDITIONS ---
+Platen Heating Mode: Both (Top + Bottom active)
+Platen State       : Open, unloaded (stationary, no PMMA/mold)
+Platen Gap         : 60 mm
+Lab Environment    : Air-conditioned indoor lab (est. 23 C)
+Target Setpoint    : 130.0 C (PMMA embossing setpoint)
+Demold Threshold   : 80.0 C (evaluated during active cooling curve)
+Cooldown Stop      : < 45.0 C
+
+--- ELECTRICAL MEASUREMENTS (24 V DC BUS) ---
+V_bus (Idle, 0% PWM, Fans OFF)         : 23.98 V
+V_bus (100% Dual-Platen Ramp Load)     : 23.98 V
+V_bus (Steady-State Hold, ~25% PWM)    : 23.98 V
+V_bus (Active Cooling, Fans ON, 0% PWM): 23.98 V
+
+--- PROTOCOL & OBSERVATIONS ---
+1. Clear ESP32 RAM ring buffer (t = 0.0 s) -> 30 s undisturbed cold baseline in IDLE (0% PWM).
+2. Preheat Only to 130.0 C -> uninterrupted ramp -> 5-minute (300 s) steady-state hold.
+3. Stop Heaters -> immediate Fan ON -> continuous active cooling down to < 45.0 C.
+4. Export lossless 1 Hz CSV directly from ESP32 (/api/history.csv) before powering down.
+5. Notes / Anomalies: None
