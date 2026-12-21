@@ -20,7 +20,7 @@ constexpr uint8_t     AP_IP_B = 168;
 constexpr uint8_t     AP_IP_C = 4;
 constexpr uint8_t     AP_IP_D = 1;
 
-constexpr uint32_t WDT_TIMEOUT_S       = 5UL;
+constexpr uint32_t WDT_TIMEOUT_S       = 8UL;
 constexpr uint32_t CTRL_TASK_STACK     = 8192UL;
 constexpr uint32_t WEB_TASK_STACK      = 8192UL;
 constexpr UBaseType_t CTRL_TASK_PRIO   = 2;
@@ -29,6 +29,9 @@ constexpr uint32_t CTRL_LOOP_PERIOD_MS = 5UL;
 constexpr uint32_t TELEM_PERIOD_MS     = 250UL;   // 4 Hz (within 2-5 Hz spec)
 constexpr uint32_t SERIAL_CSV_MS       = 1000UL;  // 1 Hz USB Serial CSV
 constexpr uint32_t WS_CLEANUP_MS       = 1000UL;
+constexpr size_t   HISTORY_CAPACITY    = 2400U;   // 40 min @ 1 Hz
+constexpr uint32_t HISTORY_SAMPLE_MS   = 1000UL;
+constexpr uint32_t LOG_FREEZE_DELAY_MS = 5000UL;  // Freeze 5 s after DONE / FAULT
 
 // =============================================================================
 // 2. Mechanical & Process Defaults (SPEC.md)
@@ -38,10 +41,12 @@ constexpr float DEFAULT_EMBOSS_TEMP_C     = 130.0f;
 constexpr float DEFAULT_DEMOLD_TEMP_C     = 80.0f;
 constexpr float DEFAULT_TARGET_FORCE_N    = 1400.0f; // 2.0 MPa on 700 mm^2
 
-constexpr float MIN_RECIPE_TEMP_C         = 25.0f;
-constexpr float MAX_RECIPE_TEMP_C         = 160.0f;
-constexpr float MIN_TARGET_FORCE_N        = 100.0f;
-constexpr float MAX_TARGET_FORCE_N        = 1900.0f;
+constexpr float MIN_EMBOSS_TEMP_C         = 30.0f;
+constexpr float MAX_EMBOSS_TEMP_C         = 160.0f;
+constexpr float MIN_DEMOLD_TEMP_C         = 25.0f;
+constexpr float DEMOLD_MARGIN_C           = 5.0f;
+constexpr float MIN_TARGET_FORCE_N        = 50.0f;
+constexpr float MAX_TARGET_FORCE_N        = 1600.0f;
 
 constexpr uint32_t DEFAULT_SOAK_S         = 60UL;
 constexpr uint32_t DEFAULT_EMBOSS_MIN_S   = 30UL;
@@ -63,7 +68,8 @@ constexpr float    PID_DERIV_LPF_ALPHA    = 0.30f;
 
 constexpr float    PREHEAT_STABLE_BAND_C  = 1.0f;
 constexpr uint32_t PREHEAT_STABLE_MS      = 5000UL;
-constexpr uint32_t PREHEAT_TIMEOUT_MS     = 900000UL;   // 15 min
+constexpr uint32_t PREHEAT_TIMEOUT_MS     = 900000UL;   // 15 min (cycle PREHEAT)
+constexpr uint32_t MANUAL_PREHEAT_TIMEOUT_MS = 1800000UL; // 30 min (IDLE Preheat Only)
 constexpr uint32_t COOLING_TIMEOUT_MS     = 1800000UL;  // 30 min
 
 constexpr float    RUNAWAY_ERR_C          = 5.0f;
@@ -86,9 +92,11 @@ constexpr uint8_t  FORCE_OVERLOAD_CONSEC    = 2;
 constexpr float    OVERLOAD_RETRACT_MM      = 5.0f;
 constexpr float    OVERLOAD_RETRACT_SPEED_MM_S = 2.0f;
 
-constexpr uint32_t HX711_WATCHDOG_MS        = 1000UL;
+constexpr uint32_t HX711_WATCHDOG_MS        = 1500UL;
 constexpr uint8_t  AUTO_TARE_SAMPLES        = 10;
-constexpr uint32_t AUTO_TARE_TIMEOUT_MS     = 2000UL;
+constexpr uint32_t AUTO_TARE_TIMEOUT_MS     = 1500UL;
+constexpr float    PRE_TARE_MAX_FORCE_N     = 100.0f;
+constexpr uint8_t  BOOT_ZERO_SAMPLES        = 5;
 
 // =============================================================================
 // 5. Motion Speeds & Viscoelastic Timing (SPEC.md)
@@ -148,12 +156,14 @@ enum FaultCode : uint8_t {
   FAULT_MANUAL_ESTOP,
   FAULT_FORCE_OVERLOAD,
   FAULT_THERM_SENSOR,
+  FAULT_THERM_MATH,
   FAULT_OVERTEMP,
   FAULT_THERMAL_RUNAWAY,
   FAULT_PREHEAT_TIMEOUT,
   FAULT_COOLING_TIMEOUT,
   FAULT_HX711_TIMEOUT,
   FAULT_AUTO_TARE_TIMEOUT,
+  FAULT_PRE_TARE_LOAD,
   FAULT_HOMING_FAILED,
   FAULT_MAX_TRAVEL,
   FAULT_STEPPER_INIT
@@ -165,12 +175,14 @@ inline const char* faultCodeToStr(FaultCode f) {
     case FAULT_MANUAL_ESTOP:      return "MANUAL_ESTOP";
     case FAULT_FORCE_OVERLOAD:    return "FORCE_OVERLOAD";
     case FAULT_THERM_SENSOR:      return "THERM_SENSOR";
+    case FAULT_THERM_MATH:        return "THERM_MATH";
     case FAULT_OVERTEMP:          return "OVERTEMP";
     case FAULT_THERMAL_RUNAWAY:   return "THERMAL_RUNAWAY";
     case FAULT_PREHEAT_TIMEOUT:   return "PREHEAT_TIMEOUT";
     case FAULT_COOLING_TIMEOUT:   return "COOLING_TIMEOUT";
     case FAULT_HX711_TIMEOUT:     return "HX711_TIMEOUT";
     case FAULT_AUTO_TARE_TIMEOUT: return "AUTO_TARE_TIMEOUT";
+    case FAULT_PRE_TARE_LOAD:     return "PRE_TARE_LOAD";
     case FAULT_HOMING_FAILED:     return "HOMING_FAILED";
     case FAULT_MAX_TRAVEL:        return "MAX_TRAVEL";
     case FAULT_STEPPER_INIT:      return "STEPPER_INIT";
@@ -183,10 +195,33 @@ enum ProcessMode : uint8_t {
   MODE_FIXED    = 1
 };
 
+inline const char* processModeToStr(uint8_t m) {
+  return (m == MODE_FIXED) ? "FIXED" : "ADAPTIVE";
+}
+
 enum CoolingMode : uint8_t {
   COOL_POSITION_LOCK = 0,
   COOL_HOLD_PACKING  = 1
 };
+
+inline const char* coolingModeToStr(uint8_t m) {
+  return (m == COOL_HOLD_PACKING) ? "HOLD_PACKING" : "POSITION_LOCK";
+}
+
+enum HeaterMode : uint8_t {
+  HEATER_BOTH     = 0,
+  HEATER_TOP_ONLY = 1,
+  HEATER_BOT_ONLY = 2
+};
+
+inline const char* heaterModeToStr(uint8_t m) {
+  switch (m) {
+    case HEATER_TOP_ONLY: return "TOP_ONLY";
+    case HEATER_BOT_ONLY: return "BOT_ONLY";
+    case HEATER_BOTH:
+    default:              return "BOTH";
+  }
+}
 
 enum CmdType : uint8_t {
   CMD_NONE = 0,
@@ -200,7 +235,8 @@ enum CmdType : uint8_t {
   CMD_STOP_HEATERS,
   CMD_SET_FAN,
   CMD_MANUAL_TARE,
-  CMD_JOG
+  CMD_JOG,
+  CMD_CLEAR_LOG
 };
 
 // =============================================================================
@@ -212,6 +248,7 @@ struct Recipe {
   float    targetForceN;
   uint8_t  processMode;   // ProcessMode
   uint8_t  coolingMode;   // CoolingMode
+  uint8_t  heaterMode;    // HeaterMode
   uint32_t soakTimeS;
   uint32_t embossMinS;
   uint32_t embossMaxS;
@@ -230,6 +267,7 @@ inline Recipe makeDefaultRecipe() {
   r.targetForceN  = DEFAULT_TARGET_FORCE_N;
   r.processMode   = MODE_ADAPTIVE;
   r.coolingMode   = COOL_POSITION_LOCK;
+  r.heaterMode    = HEATER_BOTH;
   r.soakTimeS     = DEFAULT_SOAK_S;
   r.embossMinS    = DEFAULT_EMBOSS_MIN_S;
   r.embossMaxS    = DEFAULT_EMBOSS_MAX_S;
@@ -256,11 +294,12 @@ inline uint32_t clampU32(uint32_t v, uint32_t lo, uint32_t hi) {
 }
 
 inline void sanitizeRecipe(Recipe& r) {
-  r.embossTempC = clampF(r.embossTempC, MIN_RECIPE_TEMP_C, MAX_RECIPE_TEMP_C);
-  r.demoldTempC = clampF(r.demoldTempC, MIN_RECIPE_TEMP_C, r.embossTempC);
+  r.embossTempC = clampF(r.embossTempC, MIN_EMBOSS_TEMP_C, MAX_EMBOSS_TEMP_C);
+  r.demoldTempC = clampF(r.demoldTempC, MIN_DEMOLD_TEMP_C, r.embossTempC - DEMOLD_MARGIN_C);
   r.targetForceN = clampF(r.targetForceN, MIN_TARGET_FORCE_N, MAX_TARGET_FORCE_N);
   r.processMode = (r.processMode == MODE_FIXED) ? MODE_FIXED : MODE_ADAPTIVE;
   r.coolingMode = (r.coolingMode == COOL_HOLD_PACKING) ? COOL_HOLD_PACKING : COOL_POSITION_LOCK;
+  if (r.heaterMode > HEATER_BOT_ONLY) r.heaterMode = HEATER_BOTH;
   r.soakTimeS = clampU32(r.soakTimeS, 0UL, 1800UL);
   r.embossMinS = clampU32(r.embossMinS, 5UL, 1800UL);
   r.embossMaxS = clampU32(r.embossMaxS, r.embossMinS, 3600UL);
@@ -281,7 +320,13 @@ struct ControlCommand {
 
 struct TelemetryPacket {
   uint32_t  uptimeMs;
+  uint32_t  cycleId;
   float     cycleTimeS;
+  float     logTimeS;
+  uint32_t  logGen;
+  uint16_t  logCount;
+  uint16_t  logCap;
+  uint32_t  recipeRev;
   uint32_t  stateElapsedS;
   FsmState  state;
   FaultCode faultCode;
@@ -312,5 +357,6 @@ struct TelemetryPacket {
 
 extern QueueHandle_t g_cmdQueue;
 extern QueueHandle_t g_telemQueue;
+extern const char*   g_resetReasonStr;
 
 }  // namespace prod

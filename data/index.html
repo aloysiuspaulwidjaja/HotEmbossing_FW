@@ -133,6 +133,19 @@
     border: 1px solid var(--border);
     border-radius: 10px;
     padding: 12px 14px;
+    transition: opacity 0.15s;
+  }
+  .card.platen-off { opacity: 0.45; }
+  .card-label-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .platen-badge {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: #334155;
+    color: #cbd5e1;
+    border: 1px solid #475569;
   }
   .card-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
   .card-val {
@@ -239,6 +252,11 @@
 </header>
 
 <main>
+  <div id="resetBanner" class="banner err hidden">
+    <span id="resetBannerMsg"><strong>Controller Reset Detected</strong></span>
+    <button type="button" onclick="dismissResetBanner()">Dismiss</button>
+  </div>
+
   <div id="calBanner" class="banner warn hidden">
     <span><strong>Calibration Required:</strong> <code>HX711_CAL_FACTOR_N</code> is <code>0.0</code>. Cycle start is blocked until transfer calibration is flashed.</span>
   </div>
@@ -253,16 +271,22 @@
   </div>
 
   <section class="cards">
-    <div class="card">
-      <div class="card-label">Top Platen Temp</div>
+    <div id="cardTop" class="card">
+      <div class="card-label-row">
+        <div class="card-label">Top Platen Temp</div>
+        <span id="badgeTopOff" class="platen-badge hidden">DISABLED</span>
+      </div>
       <div id="valTopC" class="card-val c-top">--.- &deg;C</div>
       <div class="card-sub">
         <span id="valTopPwm">PWM: 0.0%</span>
         <span id="valTopMv">0 mV</span>
       </div>
     </div>
-    <div class="card">
-      <div class="card-label">Bottom Platen Temp</div>
+    <div id="cardBot" class="card">
+      <div class="card-label-row">
+        <div class="card-label">Bottom Platen Temp</div>
+        <span id="badgeBotOff" class="platen-badge hidden">DISABLED</span>
+      </div>
       <div id="valBotC" class="card-val c-bot">--.- &deg;C</div>
       <div class="card-sub">
         <span id="valBotPwm">PWM: 0.0%</span>
@@ -299,11 +323,15 @@
         <span><i class="swatch" style="background:#fb923c"></i>Top &deg;C</span>
         <span><i class="swatch" style="background:#38bdf8"></i>Bot &deg;C</span>
         <span><i class="swatch" style="background:#a855f7"></i>Force (N)</span>
-        <span id="csvCount" style="color:#cbd5e1;">Samples: 0</span>
+        <span id="logCounter" style="color:#cbd5e1;">ESP32 Log: 0 / 2400</span>
       </div>
-      <div style="display:flex;gap:8px;">
-        <button onclick="clearPlot()">Clear Plot</button>
-        <button class="btn-primary" onclick="downloadCsv()">Download CSV</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <div class="seg" style="width:auto;">
+          <button id="btnViewFull" type="button" class="active" onclick="setChartView('full')">Full Run</button>
+          <button id="btnView2m" type="button" onclick="setChartView('2m')">Last 2 min</button>
+        </div>
+        <button id="btnClearPlot" onclick="clearPlot()">Clear Plot</button>
+        <button id="btnDownloadCsv" class="btn-primary" onclick="downloadCsv()">Download CSV</button>
       </div>
     </div>
     <div class="chart-wrap">
@@ -321,15 +349,15 @@
       <div class="form-grid">
         <div class="field">
           <label for="inEmbossC">Emboss Temp (&deg;C)</label>
-          <input id="inEmbossC" type="number" step="0.5" min="25" max="160" value="130.0">
+          <input id="inEmbossC" type="number" step="0.5" min="30" max="160" value="130.0">
         </div>
         <div class="field">
           <label for="inDemoldC">Demold Temp (&deg;C)</label>
-          <input id="inDemoldC" type="number" step="0.5" min="25" max="160" value="80.0">
+          <input id="inDemoldC" type="number" step="0.5" min="25" max="155" value="80.0">
         </div>
         <div class="field">
           <label for="inForceN">Target Force (N) <span id="lblTargetMpa">2.00 MPa</span></label>
-          <input id="inForceN" type="number" step="10" min="100" max="1900" value="1400" oninput="updateTargetMpa()">
+          <input id="inForceN" type="number" step="10" min="50" max="1600" value="1400" oninput="updateTargetMpa()">
         </div>
       </div>
 
@@ -348,6 +376,15 @@
             <button id="btnCoolPack" type="button" onclick="setCool(1)">Hold Packing Force</button>
           </div>
           <div id="coolHint" class="small-note" style="margin-top:4px;">Locks Z-axis during cooling (lower residual stress, easier demold).</div>
+        </div>
+      </div>
+
+      <div style="margin:0 0 10px;">
+        <div class="card-label" style="margin-bottom:4px;">Platen Heating Mode</div>
+        <div class="seg">
+          <button id="btnHeatBoth" type="button" class="active" onclick="setHeatMode(0)">Both</button>
+          <button id="btnHeatTop" type="button" onclick="setHeatMode(1)">Top Only</button>
+          <button id="btnHeatBot" type="button" onclick="setHeatMode(2)">Bot Only</button>
         </div>
       </div>
 
@@ -407,7 +444,7 @@
 
       <div class="btn-row" style="margin-top:0;">
         <button id="btnHome" class="btn-primary" onclick="sendCmd({cmd:'home'})">Home</button>
-        <button id="btnPreheat" class="btn-amber" onclick="sendCmd({cmd:'preheat'})">Preheat Only</button>
+        <button id="btnPreheat" class="btn-amber" onclick="preheatOnly()">Preheat Only</button>
         <button id="btnStopHeat" onclick="sendCmd({cmd:'stop_heaters'})">Stop Heaters</button>
       </div>
       <div class="btn-row">
@@ -437,24 +474,34 @@
     "SOAK","EMBOSS","STRESS_RELAX","COOLING","DEMOLD_PEEL","DONE"
   ];
   const MOLD_AREA = 700.0;
-  const MAX_PLOT_PTS = 300;
-  const MAX_CSV_ROWS = 12000;
+  const MAX_HISTORY_PTS = 2400;
 
   let ws = null;
   let reconnectTimer = null;
+  let lastWsMsgMs = 0;
+  let lastWsAttemptMs = 0;
   let recipeSynced = false;
   let recipeDirty = false;
+  let lastRecipeRev = 0;
   let curMode = 0;
   let curCool = 0;
-  let lastState = "IDLE";
+  let curHeatMode = 0;
+  let lastState = null;
   let lastTelem = null;
-  let lastCsvLogMs = 0;
+  let chartView = "full";
+  let isHydrating = false;
+  let currentLogGen = null;
+  let lastPlottedLogCount = 0;
+  let lastPlottedTimeS = -1;
+  let downloadedSinceDone = false;
+  let resetBannerDismissed = false;
 
   const ADAPT_ONLY_IDS = ["inEMin","inEMax","inRMin","inRMax","inDxdt","inDfdt"];
   const FIXED_ONLY_IDS = ["inEFix","inRFix"];
   const ALWAYS_RECIPE_IDS = [
     "inEmbossC","inDemoldC","inForceN","inSoakS",
-    "btnModeAdapt","btnModeFixed","btnCoolLock","btnCoolPack","btnSaveRecipe"
+    "btnModeAdapt","btnModeFixed","btnCoolLock","btnCoolPack",
+    "btnHeatBoth","btnHeatTop","btnHeatBot","btnSaveRecipe"
   ];
   const ALL_RECIPE_INPUT_IDS = [
     "inEmbossC","inDemoldC","inForceN","inSoakS",
@@ -462,8 +509,8 @@
     "inDxdt","inDfdt"
   ];
 
-  const plotBuf = [];
-  const csvRows = [];
+  // Single-source-of-truth chart buffer hydrated 1:1 from ESP32 RAM ring buffer
+  const chartPts = [];
 
   const $ = (id) => document.getElementById(id);
 
@@ -518,6 +565,15 @@
     if (fromUser) setRecipeDirty(true);
   };
 
+  function updatePlatenCardStates(heatMode) {
+    const topOff = (heatMode === 2);
+    const botOff = (heatMode === 1);
+    $("cardTop").classList.toggle("platen-off", topOff);
+    $("badgeTopOff").classList.toggle("hidden", !topOff);
+    $("cardBot").classList.toggle("platen-off", botOff);
+    $("badgeBotOff").classList.toggle("hidden", !botOff);
+  }
+
   window.setCool = function(c, fromUser = true) {
     curCool = c ? 1 : 0;
     $("btnCoolLock").classList.toggle("active", curCool === 0);
@@ -528,13 +584,24 @@
     if (fromUser) setRecipeDirty(true);
   };
 
+  window.setHeatMode = function(hm, fromUser = true) {
+    const v = parseInt(hm, 10);
+    curHeatMode = (v === 1 || v === 2) ? v : 0;
+    $("btnHeatBoth").classList.toggle("active", curHeatMode === 0);
+    $("btnHeatTop").classList.toggle("active", curHeatMode === 1);
+    $("btnHeatBot").classList.toggle("active", curHeatMode === 2);
+    updatePlatenCardStates(curHeatMode);
+    if (fromUser) setRecipeDirty(true);
+  };
+
   function collectRecipe() {
     return {
-      emboss_c: parseFloat($("inEmbossC").value) || 130.0,
-      demold_c: parseFloat($("inDemoldC").value) || 80.0,
-      force_n:  parseFloat($("inForceN").value)  || 1400.0,
-      mode:     curMode,
-      cool:     curCool,
+      emboss_c:  parseFloat($("inEmbossC").value) || 130.0,
+      demold_c:  parseFloat($("inDemoldC").value) || 80.0,
+      force_n:   parseFloat($("inForceN").value)  || 1400.0,
+      mode:      curMode,
+      cool:      curCool,
+      heat_mode: curHeatMode,
       soak_s:   parseInt($("inSoakS").value, 10) || 0,
       e_min:    parseInt($("inEMin").value, 10)  || 30,
       e_max:    parseInt($("inEMax").value, 10)  || 300,
@@ -563,6 +630,7 @@
     $("inDfdt").value    = r.dfdt_th;
     setMode(r.mode ? 1 : 0, false);
     setCool(r.cool ? 1 : 0, false);
+    setHeatMode(r.heat_mode !== undefined ? r.heat_mode : 0, false);
     updateTargetMpa();
     setRecipeDirty(false);
     updateRecipeFieldStates();
@@ -577,37 +645,116 @@
     sendCmd({ cmd: "estop" });
   };
 
+  window.dismissResetBanner = function() {
+    resetBannerDismissed = true;
+    $("resetBanner").classList.add("hidden");
+  };
+
+  window.setChartView = function(v) {
+    chartView = (v === "2m") ? "2m" : "full";
+    $("btnViewFull").classList.toggle("active", chartView === "full");
+    $("btnView2m").classList.toggle("active", chartView === "2m");
+    drawChart();
+  };
+
   window.saveRecipe = function() {
-    const msg = Object.assign({ cmd: "set_recipe" }, collectRecipe());
+    const msg = Object.assign({ cmd: "save_recipe" }, collectRecipe());
     sendCmd(msg);
     setRecipeDirty(false);
+  };
+
+  window.preheatOnly = function() {
+    if (recipeDirty) {
+      sendCmd(Object.assign({ cmd: "save_recipe" }, collectRecipe()));
+      setRecipeDirty(false);
+      setTimeout(function() {
+        sendCmd({ cmd: "preheat_only" });
+      }, 150);
+    } else {
+      sendCmd({ cmd: "preheat_only" });
+    }
   };
 
   window.startCycle = function() {
-    const msg = Object.assign({ cmd: "start_cycle" }, collectRecipe());
-    sendCmd(msg);
-    setRecipeDirty(false);
+    const logCount = lastTelem ? (lastTelem.logCount || 0) : 0;
+    if (lastState === "DONE" && logCount > 10 && !downloadedSinceDone) {
+      const ok = confirm("Completed run log has not been downloaded. Start new cycle and overwrite ESP32 RAM log?");
+      if (!ok) return;
+    }
+    downloadedSinceDone = false;
+
+    const rec = collectRecipe();
+    if (recipeDirty) {
+      sendCmd(Object.assign({ cmd: "save_recipe" }, rec));
+      setRecipeDirty(false);
+      setTimeout(function() {
+        sendCmd(Object.assign({ cmd: "start_cycle" }, rec));
+      }, 150);
+    } else {
+      sendCmd(Object.assign({ cmd: "start_cycle" }, rec));
+    }
   };
 
+  async function hydrateFromEsp32() {
+    if (isHydrating) return;
+    isHydrating = true;
+    try {
+      const res = await fetch("/api/history.csv?t=" + Date.now(), { cache: "no-store" });
+      if (!res.ok) return;
+      const text = await res.text();
+      const lines = text.split(/\r?\n/);
+      const parsed = [];
+      let headerSeen = false;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line || line.charAt(0) === "#") continue;
+        if (!headerSeen) {
+          headerSeen = true; // skip CSV header row
+          continue;
+        }
+        const cols = line.split(",");
+        if (cols.length < 7) continue;
+        const t = parseFloat(cols[0]);
+        const top = parseFloat(cols[2]);
+        const bot = parseFloat(cols[3]);
+        const force = parseFloat(cols[6]);
+        if (isFinite(t) && isFinite(top) && isFinite(bot) && isFinite(force)) {
+          parsed.push({ t, top, bot, force });
+        }
+      }
+      chartPts.length = 0;
+      const start = Math.max(0, parsed.length - MAX_HISTORY_PTS);
+      for (let i = start; i < parsed.length; i++) {
+        chartPts.push(parsed[i]);
+      }
+      lastPlottedLogCount = chartPts.length;
+      lastPlottedTimeS = chartPts.length ? chartPts[chartPts.length - 1].t : -1;
+      drawChart();
+    } catch (_) {
+    } finally {
+      isHydrating = false;
+    }
+  }
+
   window.clearPlot = function() {
-    plotBuf.length = 0;
-    csvRows.length = 0;
-    $("csvCount").textContent = "Samples: 0";
+    const canClear = (lastState === "IDLE" || lastState === "DONE" || lastState === "FAULT");
+    if (!canClear) return;
+    if (!confirm("Clear plot and wipe the ESP32 RAM log?")) return;
+    chartPts.length = 0;
+    lastPlottedLogCount = 0;
+    lastPlottedTimeS = -1;
+    sendCmd({ cmd: "clear_log" });
     drawChart();
   };
 
   window.downloadCsv = function() {
-    const header = "time_s,state,top_C,bot_C,pwm_top,pwm_bot,force_N,pos_mm,dxdt,dFdt\n";
-    const body = csvRows.join("\n");
-    const blob = new Blob([header + body + (body ? "\n" : "")], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
+    downloadedSinceDone = true;
     const a = document.createElement("a");
-    a.href = url;
-    a.download = "hot_emboss_log.csv";
+    a.href = "/api/history.csv?t=" + Date.now();
+    a.download = "hot_emboss_esp32_log.csv";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
   };
 
   document.addEventListener("keydown", function(e) {
@@ -630,6 +777,7 @@
 
     updateRecipeFieldStates(canEditRecipe);
     $("btnStartCycle").disabled = !canEditRecipe || !t.hx_cal;
+    $("btnClearPlot").disabled = !(isIdle || isDone || isFault);
     $("btnClearFault").disabled = !isFault;
     $("btnAckDone").classList.toggle("hidden", !isDone);
 
@@ -644,16 +792,30 @@
   function handleTelemetry(t) {
     lastTelem = t;
 
+    // Reset warning banner (TASK_WDT / BROWNOUT)
+    if (t.resetReason && !resetBannerDismissed) {
+      $("resetBannerMsg").innerHTML =
+        "<strong>Warning:</strong> ESP32 rebooted due to <code>" + t.resetReason + "</code>. Verify hardware before running a cycle.";
+      $("resetBanner").classList.remove("hidden");
+    }
+
+    // Detect entry into DONE to require download warning before overwrite
+    if (lastState !== "DONE" && t.state === "DONE") {
+      downloadedSinceDone = false;
+    }
+
+    // Sync initial recipe or backend-clamped recipe echo-back
     if (!recipeSynced && t.recipe) {
       applyRecipeToForm(t.recipe);
       recipeSynced = true;
+      lastRecipeRev = t.recipe_rev || 0;
+    } else if (t.recipe && t.recipe_rev !== undefined && t.recipe_rev !== lastRecipeRev && !recipeDirty) {
+      applyRecipeToForm(t.recipe);
+      lastRecipeRev = t.recipe_rev;
+    } else if (t.recipe && t.recipe.heat_mode !== undefined) {
+      updatePlatenCardStates(t.recipe.heat_mode);
     }
 
-    // Detect cycle restart to reset client plot/CSV if moving IDLE/DONE -> HOMING
-    if ((lastState === "IDLE" || lastState === "DONE") && t.state === "HOMING") {
-      plotBuf.length = 0;
-      csvRows.length = 0;
-    }
     lastState = t.state;
 
     // Header status
@@ -708,36 +870,48 @@
 
     updateControlsState(t);
 
-    // Append to plot buffer
-    plotBuf.push({
-      top: t.top_c,
-      bot: t.bot_c,
-      force: t.force_n
-    });
-    if (plotBuf.length > MAX_PLOT_PTS) plotBuf.shift();
+    // Update ESP32 Log counter
+    const logCount = t.logCount || 0;
+    const logCap = t.logCap || MAX_HISTORY_PTS;
+    $("logCounter").textContent = "ESP32 Log: " + logCount + " / " + logCap;
 
-    // Append to browser-side CSV array at ~1 Hz
-    const nowMs = Date.now();
-    if (nowMs - lastCsvLogMs >= 950) {
-      lastCsvLogMs = nowMs;
-      const tSec = t.cycle_s > 0 ? t.cycle_s : (t.uptime_ms / 1000.0);
-      csvRows.push([
-        tSec.toFixed(1),
-        t.state,
-        t.top_c.toFixed(2),
-        t.bot_c.toFixed(2),
-        t.pwm_top.toFixed(1),
-        t.pwm_bot.toFixed(1),
-        t.force_n.toFixed(2),
-        t.pos_mm.toFixed(3),
-        t.dxdt.toFixed(5),
-        t.dFdt.toFixed(3)
-      ].join(","));
-      if (csvRows.length > MAX_CSV_ROWS) csvRows.shift();
-      $("csvCount").textContent = "Samples: " + csvRows.length;
+    // Generation-synced 1 Hz chart updates (paused during HTTP hydration)
+    if (!isHydrating && t.logGen !== undefined) {
+      if (currentLogGen === null || t.logGen !== currentLogGen) {
+        chartPts.length = 0;
+        currentLogGen = t.logGen;
+        lastPlottedLogCount = 0;
+        lastPlottedTimeS = -1;
+        if (logCount > 1) {
+          hydrateFromEsp32();
+          return;
+        }
+      }
+
+      if (logCount > lastPlottedLogCount) {
+        const ptTime = (t.logTime_s !== undefined) ? t.logTime_s : (t.uptime_ms / 1000.0);
+        if (ptTime >= lastPlottedTimeS) {
+          chartPts.push({
+            t: ptTime,
+            top: t.top_c,
+            bot: t.bot_c,
+            force: t.force_n
+          });
+          if (chartPts.length > MAX_HISTORY_PTS) chartPts.shift();
+          lastPlottedTimeS = ptTime;
+        }
+        lastPlottedLogCount = logCount;
+        drawChart();
+      }
     }
+  }
 
-    drawChart();
+  function formatElapsed(sec) {
+    const s = Math.max(0, Math.round(sec));
+    if (s < 60) return s + "s";
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return m + "m" + (rem < 10 ? "0" : "") + rem + "s";
   }
 
   // Native HTML5 Canvas Dual-Axis Live Chart (100% Offline)
@@ -811,18 +985,34 @@
       ctx.setLineDash([]);
     }
 
-    // Plot series
-    const n = plotBuf.length;
-    if (n >= 2) {
-      const xAt = (i) => padL + (i / (MAX_PLOT_PTS - 1)) * pw;
+    // Select visible slice: Full Run or Last 2 min (120 s)
+    let pts = chartPts;
+    let xMin = 0;
+    let xMax = 10;
+    if (chartPts.length > 0) {
+      const latestT = chartPts[chartPts.length - 1].t;
+      if (chartView === "2m") {
+        xMax = Math.max(120, latestT);
+        xMin = Math.max(0, xMax - 120);
+        pts = chartPts.filter((p) => p.t >= xMin);
+      } else {
+        xMin = chartPts[0].t;
+        xMax = Math.max(xMin + 10, latestT);
+      }
+    }
+
+    // Plot series with elapsed-time X axis
+    if (pts.length >= 2) {
+      const span = Math.max(1, xMax - xMin);
+      const xAtT = (tVal) => padL + ((tVal - xMin) / span) * pw;
 
       const drawSeries = (getter, yFn, color) => {
         ctx.strokeStyle = color;
         ctx.lineWidth = 2;
         ctx.beginPath();
-        for (let i = 0; i < n; i++) {
-          const x = xAt(i);
-          const y = yFn(getter(plotBuf[i]));
+        for (let i = 0; i < pts.length; i++) {
+          const x = xAtT(pts[i].t);
+          const y = yFn(getter(pts[i]));
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }
@@ -834,14 +1024,33 @@
       drawSeries((p) => p.force, yForce, "#a855f7");
     }
 
+    // Elapsed-time X-axis tick labels
+    ctx.fillStyle = "#64748b";
+    ctx.font = "11px ui-monospace, monospace";
+    const xTicks = 5;
+    for (let i = 0; i <= xTicks; i++) {
+      const frac = i / xTicks;
+      const x = padL + frac * pw;
+      const tLabel = formatElapsed(xMin + frac * (xMax - xMin));
+      ctx.textAlign = (i === 0) ? "left" : (i === xTicks ? "right" : "center");
+      ctx.fillText(tLabel, x, h - 6);
+    }
+
     // Plot border
     ctx.strokeStyle = "#2a3646";
     ctx.lineWidth = 1;
     ctx.strokeRect(padL, padT, pw, ph);
+  }
 
-    ctx.fillStyle = "#64748b";
-    ctx.textAlign = "center";
-    ctx.fillText("Rolling Window (~75 s @ 4 Hz)", padL + pw * 0.5, h - 6);
+  function closeWsInstance() {
+    if (!ws) return;
+    const old = ws;
+    ws = null;
+    old.onopen = null;
+    old.onmessage = null;
+    old.onclose = null;
+    old.onerror = null;
+    try { old.close(); } catch (_) {}
   }
 
   function connectWs() {
@@ -849,35 +1058,48 @@
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    closeWsInstance();
+
     const host = location.hostname || "192.168.4.1";
     const url = "ws://" + host + "/ws";
+    let sock = null;
+    lastWsAttemptMs = Date.now();
     try {
-      ws = new WebSocket(url);
+      sock = new WebSocket(url);
+      ws = sock;
     } catch (_) {
       scheduleReconnect();
       return;
     }
 
-    ws.onopen = function() {
+    sock.onopen = function() {
+      if (ws !== sock) return;
+      lastWsMsgMs = Date.now();
       $("connDot").classList.add("ok");
       recipeSynced = false;
+      hydrateFromEsp32();
     };
 
-    ws.onmessage = function(ev) {
+    sock.onmessage = function(ev) {
+      if (ws !== sock) return;
+      lastWsMsgMs = Date.now();
       try {
         const obj = JSON.parse(ev.data);
         handleTelemetry(obj);
       } catch (_) {}
     };
 
-    ws.onclose = function() {
+    sock.onclose = function() {
+      if (ws !== sock) return;
+      ws = null;
       $("connDot").classList.remove("ok");
       $("statusMsg").textContent = "Disconnected — reconnecting to controller...";
       scheduleReconnect();
     };
 
-    ws.onerror = function() {
-      try { ws.close(); } catch (_) {}
+    sock.onerror = function() {
+      if (ws !== sock) return;
+      try { sock.close(); } catch (_) {}
     };
   }
 
@@ -887,16 +1109,30 @@
     }
   }
 
+  // 1 s WebSocket watchdog: recover cleanly from silent SoftAP stalls (> 3.5 s no message)
+  setInterval(function() {
+    const now = Date.now();
+    if (ws && ws.readyState === WebSocket.OPEN && (now - lastWsMsgMs > 3500)) {
+      $("connDot").classList.remove("ok");
+      $("statusMsg").textContent = "WebSocket stalled (>3.5 s) — reconnecting...";
+      connectWs();
+    } else if (ws && ws.readyState === WebSocket.CONNECTING && (now - lastWsAttemptMs > 4000)) {
+      connectWs();
+    }
+  }, 1000);
+
   ALL_RECIPE_INPUT_IDS.forEach((id) => {
     const el = $(id);
     el.addEventListener("input", () => setRecipeDirty(true));
     el.addEventListener("change", () => setRecipeDirty(true));
   });
+  updatePlatenCardStates(curHeatMode);
   updateRecipeFieldStates(true);
   setRecipeDirty(false);
 
   window.addEventListener("resize", drawChart);
   drawChart();
+  hydrateFromEsp32();
   connectWs();
 })();
 </script>

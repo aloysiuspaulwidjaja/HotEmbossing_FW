@@ -11,11 +11,15 @@
 
 #include "config_prod.h"
 #include "filters.h"
+#include "history_log.h"
 #include "hw_config.h"
 #include "thermal_pid.h"
 #include "thermistor.h"
 
 namespace prod {
+
+HistoryRingBuffer g_history;
+
 namespace {
 
 enum HomeSubState : uint8_t {
@@ -36,8 +40,7 @@ enum JogState : uint8_t {
   JOG_DOWN
 };
 
-// FreeRTOS task handle & critical section mux for HX711
-TaskHandle_t s_ctrlTaskHandle = nullptr;
+// FreeRTOS critical section mux for HX711
 portMUX_TYPE s_hxMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Hardware objects exclusively owned by Core 1
@@ -74,7 +77,11 @@ float    s_pwmBotPct = 0.0f;
 
 uint32_t s_stateEnterMs = 0;
 uint32_t s_cycleStartMs = 0;
+uint32_t s_cycleId = 0;
+uint32_t s_recipeRev = 1;
 uint32_t s_manualPreheatStartMs = 0;
+bool     s_logFrozen = false;
+uint32_t s_lastHistoryMs = 0;
 
 // Homing substates
 HomeSubState s_homeSub = HOME_FAST_SEEK;
@@ -91,9 +98,14 @@ bool     s_autoTareActive = false;
 int64_t  s_tareSum = 0;
 uint8_t  s_tareCount = 0;
 uint32_t s_tareStartMs = 0;
+uint32_t s_tareLastSampleMs = 0;
 
-// HX711 state
+// HX711 state & boot zero reference (for pre-tare overload check)
 long     s_hxOffset = 0;
+long     s_bootHxZero = 0;
+int64_t  s_bootHxZeroSum = 0;
+uint8_t  s_bootHxZeroCount = 0;
+bool     s_bootHxZeroValid = false;
 long     s_lastHxRaw = 0;
 bool     s_hxEverReady = false;
 bool     s_hxReadyLive = false;
@@ -142,6 +154,14 @@ size_t s_cliLen = 0;
 // =============================================================================
 inline bool isTopLimitTriggered() {
   return digitalRead(PIN_LIMIT_TOP) == LIMIT_TRIGGER_STATE;
+}
+
+inline bool isTopHeaterEnabled() {
+  return s_recipe.heaterMode != HEATER_BOT_ONLY;
+}
+
+inline bool isBotHeaterEnabled() {
+  return s_recipe.heaterMode != HEATER_TOP_ONLY;
 }
 
 inline bool isHxCalibrated() {
@@ -295,16 +315,24 @@ void enterState(FsmState next, uint32_t now, const char* msg) {
       s_cycleActive = false;
       s_autoTareActive = false;
       s_jogState = JOG_NONE;
+      s_pidTop.clearInit();
+      s_pidBot.clearInit();
+      s_runawayTop.reset();
+      s_runawayBot.reset();
       resetDriveTracking();
       break;
 
     case STATE_HOMING:
+      s_manualPreheat = false;
+      s_manualPreheatStartMs = 0;
       s_homeMoveIssued = false;
       s_homeStopTrig = false;
       s_homeSub = isTopLimitTriggered() ? HOME_BACKOFF_INITIAL : HOME_FAST_SEEK;
       break;
 
     case STATE_PREHEAT:
+      s_manualPreheat = false;
+      s_manualPreheatStartMs = 0;
       s_preheatStableActive = false;
       s_preheatStableStartMs = 0;
       setFan(false);
@@ -320,6 +348,7 @@ void enterState(FsmState next, uint32_t now, const char* msg) {
       s_tareSum = 0;
       s_tareCount = 0;
       s_tareStartMs = now;
+      s_tareLastSampleMs = now;
       stopMotionSmooth();
       break;
 
@@ -385,8 +414,10 @@ void enterState(FsmState next, uint32_t now, const char* msg) {
     case STATE_FAULT:
       s_cycleActive = false;
       s_manualPreheat = false;
+      s_manualPreheatStartMs = 0;
       s_autoTareActive = false;
       s_manualTareBusy = false;
+      killHeaters();
       break;
 
     default:
@@ -399,6 +430,7 @@ void enterFault(FaultCode code, const char* msg, uint32_t now, bool turnFanOn, b
   killHeaters();
   stopMotionImmediate();
   s_manualPreheat = false;
+  s_manualPreheatStartMs = 0;
   s_autoTareActive = false;
   s_manualTareBusy = false;
   s_cycleActive = false;
@@ -430,6 +462,7 @@ void triggerManualEstop(uint32_t now) {
   s_overloadRetractPending = false;
   s_overloadRetractMoving = false;
   s_manualPreheat = false;
+  s_manualPreheatStartMs = 0;
   s_autoTareActive = false;
   s_manualTareBusy = false;
   s_cycleActive = false;
@@ -471,12 +504,42 @@ void pollHx711(uint32_t now) {
   s_lastHxReadyMs = now;
   s_lastHxRaw = rawSample;
 
+  // Capture unloaded boot zero baseline from first 5 ready HX711 samples
+  if (!s_bootHxZeroValid && !s_autoTareActive && !s_manualTareBusy) {
+    s_bootHxZeroSum += static_cast<int64_t>(rawSample);
+    ++s_bootHxZeroCount;
+    if (s_bootHxZeroCount >= BOOT_ZERO_SAMPLES) {
+      s_bootHxZero = static_cast<long>(s_bootHxZeroSum / static_cast<int64_t>(BOOT_ZERO_SAMPLES));
+      s_bootHxZeroValid = true;
+      s_hxOffset = s_bootHxZero;
+      s_forceMed3.reset();
+      s_forceEma.reset();
+      s_forceMedianN = 0.0f;
+      s_forceEmaN = 0.0f;
+      Serial.printf("[HX711] Boot zero captured (%u samples): %ld\n",
+                    static_cast<unsigned>(BOOT_ZERO_SAMPLES), s_bootHxZero);
+    }
+  }
+
   // Handle asynchronous 10-sample tare accumulation (AUTO_TARE or Manual Tare)
   if (s_autoTareActive || s_manualTareBusy) {
+    s_tareLastSampleMs = now;
     s_tareSum += static_cast<int64_t>(rawSample);
     ++s_tareCount;
     if (s_tareCount >= AUTO_TARE_SAMPLES) {
-      s_hxOffset = static_cast<long>(s_tareSum / static_cast<int64_t>(AUTO_TARE_SAMPLES));
+      const long avgRaw = static_cast<long>(s_tareSum / static_cast<int64_t>(AUTO_TARE_SAMPLES));
+
+      // Pre-tare overload guard during AUTO_TARE (reject > 100 N deviation from boot zero)
+      if (s_autoTareActive && isHxCalibrated() && s_bootHxZeroValid) {
+        const float preTareN = fabsf(static_cast<float>(avgRaw - s_bootHxZero) / HX711_CAL_FACTOR_N);
+        if (preTareN > PRE_TARE_MAX_FORCE_N) {
+          s_autoTareActive = false;
+          enterFault(FAULT_PRE_TARE_LOAD, "Platen loaded during tare", now, false, false);
+          return;
+        }
+      }
+
+      s_hxOffset = avgRaw;
       s_forceMed3.reset();
       s_forceEma.reset();
       s_forceMedianN = 0.0f;
@@ -557,8 +620,13 @@ void handleCommand(const ControlCommand& cmd, uint32_t now) {
         setStatusMsg("Cannot clear fault: thermistor sensor error");
         return;
       }
-      if (s_ntcTop.tempC() >= CLEAR_FAULT_MAX_TEMP_C ||
-          s_ntcBot.tempC() >= CLEAR_FAULT_MAX_TEMP_C) {
+      const float tTop = s_ntcTop.tempC();
+      const float tBot = s_ntcBot.tempC();
+      if (isnan(tTop) || isinf(tTop) || isnan(tBot) || isinf(tBot)) {
+        setStatusMsg("Cannot clear fault: thermistor math fault");
+        return;
+      }
+      if (tTop >= CLEAR_FAULT_MAX_TEMP_C || tBot >= CLEAR_FAULT_MAX_TEMP_C) {
         setStatusMsg("Cannot clear fault: platen temp >= 160 C");
         return;
       }
@@ -568,6 +636,10 @@ void handleCommand(const ControlCommand& cmd, uint32_t now) {
       }
       s_faultCode = FAULT_NONE;
       s_overloadConsec = 0;
+      s_pidTop.clearInit();
+      s_pidBot.clearInit();
+      s_runawayTop.reset();
+      s_runawayBot.reset();
       enterState(STATE_IDLE, now, "Fault cleared — IDLE");
       break;
     }
@@ -580,7 +652,19 @@ void handleCommand(const ControlCommand& cmd, uint32_t now) {
       Recipe next = cmd.recipe;
       sanitizeRecipe(next);
       s_recipe = next;
-      setStatusMsg("Recipe updated");
+      // Always reset PID integral/derivative state on recipe save or heaterMode change
+      s_pidTop.clearInit();
+      s_pidBot.clearInit();
+      s_runawayTop.reset();
+      s_runawayBot.reset();
+      if (s_state == STATE_IDLE && s_manualPreheat) {
+        const float nextTop = isTopHeaterEnabled() ? s_pwmTopPct : 0.0f;
+        const float nextBot = isBotHeaterEnabled() ? s_pwmBotPct : 0.0f;
+        setHeatersRaw(nextTop, nextBot);
+      }
+      g_history.updateRecipeMeta(s_recipe);
+      ++s_recipeRev;
+      setStatusMsg("Recipe saved & echoed");
       break;
     }
 
@@ -605,15 +689,37 @@ void handleCommand(const ControlCommand& cmd, uint32_t now) {
       Recipe next = cmd.recipe;
       sanitizeRecipe(next);
       s_recipe = next;
+      ++s_recipeRev;
       s_manualPreheat = false;
+      s_manualPreheatStartMs = 0;
       s_manualTareBusy = false;
+      s_pidTop.clearInit();
+      s_pidBot.clearInit();
+      s_runawayTop.reset();
+      s_runawayBot.reset();
       s_cycleActive = true;
       s_cycleStartMs = now;
+      ++s_cycleId;
       s_overloadConsec = 0;
+      // Reset single-source-of-truth RAM log clock (t = 0.0) and increment logGen
+      g_history.clear(now, s_recipe);
+      s_logFrozen = false;
+      s_lastHistoryMs = 0;
       printCsvHeader();
       enterState(STATE_HOMING, now, "Cycle started — homing to top limit");
       break;
     }
+
+    case CMD_CLEAR_LOG:
+      if (s_state != STATE_IDLE && s_state != STATE_DONE && s_state != STATE_FAULT) {
+        setStatusMsg("Clear Log only allowed in IDLE, DONE, or FAULT");
+        return;
+      }
+      g_history.clear(now, s_recipe);
+      s_logFrozen = false;
+      s_lastHistoryMs = 0;
+      setStatusMsg("ESP32 RAM log cleared (t = 0.0 s)");
+      break;
 
     case CMD_ACK_DONE:
       if (s_state == STATE_DONE) {
@@ -659,6 +765,7 @@ void handleCommand(const ControlCommand& cmd, uint32_t now) {
         return;
       }
       s_manualPreheat = false;
+      s_manualPreheatStartMs = 0;
       killHeaters();
       setStatusMsg("Heaters stopped (0%)");
       break;
@@ -688,6 +795,7 @@ void handleCommand(const ControlCommand& cmd, uint32_t now) {
       s_tareSum = 0;
       s_tareCount = 0;
       s_tareStartMs = now;
+      s_tareLastSampleMs = now;
       setStatusMsg("Manual tare: collecting 10 HX711 samples...");
       break;
 
@@ -798,9 +906,10 @@ void pollSerialCli(uint32_t now) {
 }
 
 // =============================================================================
-// Thermal Safety & 1.0 s PID Update
+// Safety-First Interlocks (Always run BEFORE PID & stepper actuation)
 // =============================================================================
-void updateThermal(uint32_t now) {
+void runSafetyInterlocks(uint32_t now) {
+  // 1. Thermistor open/short, NaN/Inf math guard, and hard over-temp on BOTH platens
   if (now - s_lastThermMs >= THERM_SAMPLE_INTERVAL_MS) {
     s_lastThermMs = now;
     const bool topOk = s_ntcTop.update();
@@ -815,7 +924,16 @@ void updateThermal(uint32_t now) {
       return;
     }
 
-    if (s_ntcTop.tempC() >= TEMP_OVERTEMP_C || s_ntcBot.tempC() >= TEMP_OVERTEMP_C) {
+    const float tTop = s_ntcTop.tempC();
+    const float tBot = s_ntcBot.tempC();
+    if (isnan(tTop) || isinf(tTop) || isnan(tBot) || isinf(tBot)) {
+      if (s_state != STATE_FAULT || s_faultCode != FAULT_THERM_MATH) {
+        enterFault(FAULT_THERM_MATH, "Thermistor math fault", now, false, false);
+      }
+      return;
+    }
+
+    if (tTop >= TEMP_OVERTEMP_C || tBot >= TEMP_OVERTEMP_C) {
       if (s_state != STATE_FAULT || s_faultCode != FAULT_OVERTEMP) {
         enterFault(FAULT_OVERTEMP,
                    "Hard over-temperature cutoff (>= 170.0 C)",
@@ -825,37 +943,105 @@ void updateThermal(uint32_t now) {
     }
   }
 
-  if (now - s_lastPidMs >= PID_UPDATE_MS) {
-    const float dtSec = (s_lastPidMs == 0) ? 1.0f : static_cast<float>(now - s_lastPidMs) / 1000.0f;
-    s_lastPidMs = now;
+  // 2. Non-blocking tare stall timeout (> 1500 ms -> FAULT)
+  if ((s_autoTareActive || s_manualTareBusy) &&
+      (now - s_tareLastSampleMs > AUTO_TARE_TIMEOUT_MS)) {
+    s_autoTareActive = false;
+    s_manualTareBusy = false;
+    enterFault(FAULT_HX711_TIMEOUT, "HX711 sensor timeout", now, false, false);
+    return;
+  }
 
-    if (isHeatingState(s_state)) {
-      const float sp = s_recipe.embossTempC;
-      const float uTop = s_pidTop.compute(sp, s_ntcTop.tempC(), dtSec);
-      const float uBot = s_pidBot.compute(sp, s_ntcBot.tempC(), dtSec);
-      setHeatersRaw(uTop, uBot);
+  // 3. HX711 stale-read watchdog (> 1500 ms) during active pressing/control states
+  if (isHxWatchdogActive(s_state)) {
+    const bool stale = (!s_hxEverReady && (now - s_stateEnterMs > HX711_WATCHDOG_MS)) ||
+                       (s_hxEverReady && (now - s_lastHxReadyMs > HX711_WATCHDOG_MS));
+    if (stale) {
+      enterFault(FAULT_HX711_TIMEOUT, "HX711 sensor timeout", now, false, false);
+      return;
+    }
+  }
 
-      if (s_runawayTop.update(true, sp, s_ntcTop.tempC(), uTop, now)) {
-        enterFault(FAULT_THERMAL_RUNAWAY, "TOP platen thermal runaway guard tripped", now, false, false);
-        return;
+  // 4. Unconditional top-limit switch guard for upward moves (even when UNHOMED)
+  if (s_stepper != nullptr && isTopLimitTriggered()) {
+    if (s_jogState == JOG_UP || s_state == STATE_DEMOLD_PEEL ||
+        s_driveDir < 0 || s_overloadRetractMoving) {
+      stopMotionImmediate();
+      if (s_jogState == JOG_UP) {
+        s_jogState = JOG_NONE;
+        setStatusMsg("Top limit hit — UP jog halted");
       }
-      if (s_runawayBot.update(true, sp, s_ntcBot.tempC(), uBot, now)) {
-        enterFault(FAULT_THERMAL_RUNAWAY, "BOT platen thermal runaway guard tripped", now, false, false);
-        return;
-      }
+    }
+  }
+}
 
-      // 15-minute safety timeout for manual preheat in IDLE
-      if (s_state == STATE_IDLE && s_manualPreheat &&
-          (now - s_manualPreheatStartMs >= PREHEAT_TIMEOUT_MS)) {
-        s_manualPreheat = false;
-        killHeaters();
-        setStatusMsg("Manual preheat 15-min timeout — heaters OFF");
-      }
+// =============================================================================
+// 1.0 s Thermal PID & Runaway Guard (runs ONLY after safety checks pass)
+// =============================================================================
+void updateThermalPid(uint32_t now) {
+  if (now - s_lastPidMs < PID_UPDATE_MS) return;
+
+  const float dtSec = (s_lastPidMs == 0) ? 1.0f : static_cast<float>(now - s_lastPidMs) / 1000.0f;
+  s_lastPidMs = now;
+
+  // Never actuate heaters while faulted or with invalid/non-finite thermistors
+  const float tTop = s_ntcTop.tempC();
+  const float tBot = s_ntcBot.tempC();
+  if (s_state == STATE_FAULT || s_ntcTop.isFault() || s_ntcBot.isFault() ||
+      !isfinite(tTop) || !isfinite(tBot) ||
+      tTop >= TEMP_OVERTEMP_C || tBot >= TEMP_OVERTEMP_C) {
+    setHeatersRaw(0.0f, 0.0f);
+    s_runawayTop.reset();
+    s_runawayBot.reset();
+    return;
+  }
+
+  if (isHeatingState(s_state)) {
+    // 30-minute safety auto-shutoff for Manual Preheat in IDLE
+    if (s_state == STATE_IDLE && s_manualPreheat &&
+        (now - s_manualPreheatStartMs >= MANUAL_PREHEAT_TIMEOUT_MS)) {
+      s_manualPreheat = false;
+      s_manualPreheatStartMs = 0;
+      killHeaters();
+      setStatusMsg("Manual preheat timeout (30 min) — heaters OFF");
+      return;
+    }
+
+    const float sp = s_recipe.embossTempC;
+    const bool topEn = isTopHeaterEnabled();
+    const bool botEn = isBotHeaterEnabled();
+
+    float uTop = 0.0f;
+    float uBot = 0.0f;
+
+    if (topEn) {
+      uTop = s_pidTop.compute(sp, tTop, dtSec);
     } else {
-      setHeatersRaw(0.0f, 0.0f);
+      s_pidTop.clearInit();
       s_runawayTop.reset();
+    }
+
+    if (botEn) {
+      uBot = s_pidBot.compute(sp, tBot, dtSec);
+    } else {
+      s_pidBot.clearInit();
       s_runawayBot.reset();
     }
+
+    setHeatersRaw(uTop, uBot);
+
+    if (topEn && s_runawayTop.update(true, sp, tTop, uTop, now)) {
+      enterFault(FAULT_THERMAL_RUNAWAY, "TOP platen thermal runaway guard tripped", now, false, false);
+      return;
+    }
+    if (botEn && s_runawayBot.update(true, sp, tBot, uBot, now)) {
+      enterFault(FAULT_THERMAL_RUNAWAY, "BOT platen thermal runaway guard tripped", now, false, false);
+      return;
+    }
+  } else {
+    setHeatersRaw(0.0f, 0.0f);
+    s_runawayTop.reset();
+    s_runawayBot.reset();
   }
 }
 
@@ -887,22 +1073,6 @@ void applyEmbossForceControl(float targetN) {
 // Finite State Machine Update (Core 1)
 // =============================================================================
 void updateFsm(uint32_t now) {
-  // Manual tare timeout check (non-faulting)
-  if (s_manualTareBusy && (now - s_tareStartMs >= AUTO_TARE_TIMEOUT_MS)) {
-    s_manualTareBusy = false;
-    setStatusMsg("Manual tare timed out (2.0 s) — check HX711");
-  }
-
-  // HX711 watchdog during active motion/pressing
-  if (isHxWatchdogActive(s_state)) {
-    if (!s_hxEverReady || (now - s_lastHxReadyMs > HX711_WATCHDOG_MS)) {
-      enterFault(FAULT_HX711_TIMEOUT,
-                 "HX711 watchdog timeout (>1.0 s without ready sample)",
-                 now, false, false);
-      return;
-    }
-  }
-
   switch (s_state) {
     case STATE_IDLE:
       if (s_stepper != nullptr && s_jogState != JOG_NONE) {
@@ -1041,9 +1211,11 @@ void updateFsm(uint32_t now) {
         // Hold stable while manual tare finishes
         break;
       }
-      const float errTop = fabsf(s_recipe.embossTempC - s_ntcTop.tempC());
-      const float errBot = fabsf(s_recipe.embossTempC - s_ntcBot.tempC());
-      if (errTop <= PREHEAT_STABLE_BAND_C && errBot <= PREHEAT_STABLE_BAND_C) {
+      const bool topOk = !isTopHeaterEnabled() ||
+                         (fabsf(s_recipe.embossTempC - s_ntcTop.tempC()) <= PREHEAT_STABLE_BAND_C);
+      const bool botOk = !isBotHeaterEnabled() ||
+                         (fabsf(s_recipe.embossTempC - s_ntcBot.tempC()) <= PREHEAT_STABLE_BAND_C);
+      if (topOk && botOk) {
         if (!s_preheatStableActive) {
           s_preheatStableActive = true;
           s_preheatStableStartMs = now;
@@ -1057,10 +1229,7 @@ void updateFsm(uint32_t now) {
     }
 
     case STATE_AUTO_TARE:
-      if (now - s_tareStartMs >= AUTO_TARE_TIMEOUT_MS) {
-        s_autoTareActive = false;
-        enterFault(FAULT_AUTO_TARE_TIMEOUT, "AUTO_TARE timeout (2.0 s)", now, false, false);
-      }
+      // Timeout handled in runSafetyInterlocks() (> 1500 ms -> FAULT_HX711_TIMEOUT)
       break;
 
     case STATE_APPROACH:
@@ -1182,9 +1351,10 @@ void updateFsm(uint32_t now) {
         stopMotionSmooth();
       }
 
-      // Wait until BOTH platens <= Demold Temp
-      if (s_ntcTop.tempC() <= s_recipe.demoldTempC &&
-          s_ntcBot.tempC() <= s_recipe.demoldTempC) {
+      // Wait until enabled platen(s) <= Demold Temp
+      const bool topCool = !isTopHeaterEnabled() || (s_ntcTop.tempC() <= s_recipe.demoldTempC);
+      const bool botCool = !isBotHeaterEnabled() || (s_ntcBot.tempC() <= s_recipe.demoldTempC);
+      if (topCool && botCool) {
         enterState(STATE_DEMOLD_PEEL, now, "DEMOLD_PEEL: slow 0.1 mm/s release (2.0 mm)");
       }
       break;
@@ -1280,18 +1450,23 @@ void updateFsm(uint32_t now) {
 }
 
 // =============================================================================
-// Telemetry & 1 Hz USB Serial CSV
+// Telemetry, Single-Source 1 Hz History Log & 1 Hz USB Serial CSV
 // =============================================================================
-void publishTelemetry(uint32_t now) {
-  if (g_telemQueue == nullptr) return;
-  if (!s_telemDirty && (now - s_lastTelemMs < TELEM_PERIOD_MS)) return;
-
-  s_lastTelemMs = now;
-  s_telemDirty = false;
+TelemetryPacket buildTelemetryPacket(uint32_t now) {
+  uint32_t logGen = 1;
+  uint16_t logCount = 0;
+  uint32_t logStartMs = 0;
+  g_history.getMeta(logGen, logCount, logStartMs);
 
   TelemetryPacket pkt{};
   pkt.uptimeMs = now;
+  pkt.cycleId = s_cycleId;
   pkt.cycleTimeS = s_cycleActive ? (static_cast<float>(now - s_cycleStartMs) / 1000.0f) : 0.0f;
+  pkt.logTimeS = static_cast<float>(now - logStartMs) / 1000.0f;
+  pkt.logGen = logGen;
+  pkt.logCount = logCount;
+  pkt.logCap = static_cast<uint16_t>(HISTORY_CAPACITY);
+  pkt.recipeRev = s_recipeRev;
   pkt.stateElapsedS = (now - s_stateEnterMs) / 1000UL;
   pkt.state = s_state;
   pkt.faultCode = s_faultCode;
@@ -1318,7 +1493,34 @@ void publishTelemetry(uint32_t now) {
   pkt.stepperRunning = (s_stepper != nullptr) ? s_stepper->isRunning() : false;
   pkt.embossHoldActive = s_embossHoldActive;
   pkt.recipe = s_recipe;
+  return pkt;
+}
 
+void updateHistoryLog(uint32_t now) {
+  // Auto-freeze ring buffer 5 s after entering DONE or FAULT
+  if ((s_state == STATE_DONE || s_state == STATE_FAULT) &&
+      (now - s_stateEnterMs >= LOG_FREEZE_DELAY_MS)) {
+    s_logFrozen = true;
+    return;
+  }
+  if (s_logFrozen) return;
+
+  if (s_lastHistoryMs == 0 || (now - s_lastHistoryMs >= HISTORY_SAMPLE_MS)) {
+    s_lastHistoryMs = now;
+    const float logTimeS = g_history.logTimeSec(now);
+    const TelemetryPacket pkt = buildTelemetryPacket(now);
+    g_history.push(pkt, logTimeS);
+  }
+}
+
+void publishTelemetry(uint32_t now) {
+  if (g_telemQueue == nullptr) return;
+  if (!s_telemDirty && (now - s_lastTelemMs < TELEM_PERIOD_MS)) return;
+
+  s_lastTelemMs = now;
+  s_telemDirty = false;
+
+  const TelemetryPacket pkt = buildTelemetryPacket(now);
   xQueueOverwrite(g_telemQueue, &pkt);
 }
 
@@ -1326,8 +1528,7 @@ void printSerialCsv(uint32_t now) {
   if (now - s_lastSerialCsvMs < SERIAL_CSV_MS) return;
   s_lastSerialCsvMs = now;
 
-  const float timeS = s_cycleActive ? (static_cast<float>(now - s_cycleStartMs) / 1000.0f)
-                                    : (static_cast<float>(now) / 1000.0f);
+  const float timeS = g_history.logTimeSec(now);
   Serial.printf("%.1f,%s,%.2f,%.2f,%.1f,%.1f,%.2f,%.3f,%.5f,%.3f\n",
                 timeS,
                 fsmStateToStr(s_state),
@@ -1341,12 +1542,9 @@ void printSerialCsv(uint32_t now) {
                 s_regForce.slope());
 }
 
-// =============================================================================
-// Core 1 Task Entry
-// =============================================================================
-void controlTaskEntry(void* /*pvParameters*/) {
-  esp_task_wdt_add(nullptr);
+}  // namespace
 
+void initControlCore1() {
   // Initialize peripherals exclusively on Core 1
   s_ntcTop.begin();
   s_ntcBot.begin();
@@ -1365,15 +1563,19 @@ void controlTaskEntry(void* /*pvParameters*/) {
 
   // Non-blocking HX711 initialization (zero wait_ready/get_value calls)
   s_scale.begin(PIN_HX711_DOUT, PIN_HX711_SCK);
-  s_lastHxReadyMs = millis();
 
   const uint32_t bootNow = millis();
+  s_lastHxReadyMs = bootNow;
   s_stateEnterMs = bootNow;
   s_lastThermMs = bootNow;
   s_lastPidMs = bootNow;
   s_lastRegPosMs = bootNow;
   s_lastTelemMs = bootNow;
   s_lastSerialCsvMs = bootNow;
+  s_lastHistoryMs = 0;
+  s_logFrozen = false;
+
+  g_history.clear(bootNow, s_recipe);
 
   if (!isHxCalibrated()) {
     setStatusMsg("READY (WARNING: HX711_CAL_FACTOR_N == 0.0 — cycle start blocked)");
@@ -1381,53 +1583,43 @@ void controlTaskEntry(void* /*pvParameters*/) {
     setStatusMsg("Ready (IDLE)");
   }
 
-  Serial.println(F("[BOOT] Core 1 control task online."));
+  Serial.println(F("[BOOT] Core 1 control loop ready."));
   printCsvHeader();
-
-  for (;;) {
-    esp_task_wdt_reset();
-    const uint32_t now = millis();
-
-    // 1. Drain Core 0 -> Core 1 command queue & USB Serial CLI
-    drainCommandQueue(now);
-    pollSerialCli(now);
-
-    // 2. Non-blocking guarded HX711 poll (3-sample median + EMA 0.2 + overload)
-    pollHx711(now);
-
-    // Keep position regression ticking at 10 Hz even if HX711 is not ready yet
-    if (now - s_lastRegPosMs >= REGRESSION_SAMPLE_MS) {
-      s_lastRegPosMs = now;
-      s_regPos.push(static_cast<float>(now) / 1000.0f, currentPosMm());
-    }
-
-    // 3. Thermistor sampling, fault cutoffs & 1.0 s PID update
-    updateThermal(now);
-
-    // 4. Viscoelastic FSM & motion safety interlocks
-    updateFsm(now);
-
-    // 5. Push TelemetryPacket to Core 0 (4 Hz + immediate on state/status changes)
-    publishTelemetry(now);
-
-    // 6. 1 Hz USB Serial CSV log
-    printSerialCsv(now);
-
-    vTaskDelay(pdMS_TO_TICKS(CTRL_LOOP_PERIOD_MS));
-  }
 }
 
-}  // namespace
+void controlLoopTick() {
+  const uint32_t now = millis();
 
-void startControlTask() {
-  xTaskCreatePinnedToCore(
-      controlTaskEntry,
-      "ctrl_core1",
-      CTRL_TASK_STACK,
-      nullptr,
-      CTRL_TASK_PRIO,
-      &s_ctrlTaskHandle,
-      1);
+  // 1. Non-blocking guarded HX711 poll (boot zero + pre-tare + median3 + EMA + overload)
+  pollHx711(now);
+
+  // 2. Safety-first interlocks BEFORE any command actuation, PID, or stepper move
+  runSafetyInterlocks(now);
+
+  // 3. Drain Core 0 -> Core 1 command queue & USB Serial CLI
+  drainCommandQueue(now);
+  pollSerialCli(now);
+
+  // Re-evaluate position regression at 10 Hz even if HX711 is not ready yet
+  if (now - s_lastRegPosMs >= REGRESSION_SAMPLE_MS) {
+    s_lastRegPosMs = now;
+    s_regPos.push(static_cast<float>(now) / 1000.0f, currentPosMm());
+  }
+
+  // 4. 1.0 s Thermal PID & runaway guard (gated on healthy, finite, non-faulted state)
+  updateThermalPid(now);
+
+  // 5. Viscoelastic FSM
+  updateFsm(now);
+
+  // 6. Single-Source-of-Truth 1 Hz RAM ring buffer (auto-freezes 5 s after DONE/FAULT)
+  updateHistoryLog(now);
+
+  // 7. Push TelemetryPacket to Core 0 (4 Hz + immediate on state/status/recipe changes)
+  publishTelemetry(now);
+
+  // 8. 1 Hz USB Serial CSV log
+  printSerialCsv(now);
 }
 
 }  // namespace prod

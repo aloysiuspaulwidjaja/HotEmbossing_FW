@@ -2,6 +2,7 @@
 
 namespace prod {
 
-void startControlTask();
+void initControlCore1();
+void controlLoopTick();
 
 }  // namespace prod

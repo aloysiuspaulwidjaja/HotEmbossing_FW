@@ -1,0 +1,223 @@
+#pragma once
+
+#include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "config_prod.h"
+#include "hw_config.h"
+
+namespace prod {
+
+// Compact packed sample (26 bytes x 2400 = 62,400 bytes static RAM, zero heap)
+struct __attribute__((packed)) HistorySample {
+  uint32_t timeDeciS;     // logTime_s * 10
+  int32_t  forceN_x100;   // force_N * 100
+  int32_t  posUm;         // pos_mm * 1000
+  int16_t  topC_x100;     // top_C * 100
+  int16_t  botC_x100;     // bot_C * 100
+  uint16_t pwmTop_x10;    // pwm_top * 10
+  uint16_t pwmBot_x10;    // pwm_bot * 10
+  int16_t  dxdt_x10000;   // dxdt * 10000 (+/- 3.2767 mm/s)
+  int16_t  dFdt_x10;      // dFdt * 10 (+/- 3276.7 N/s)
+  uint8_t  state;         // FsmState
+  uint8_t  heaterMode;    // HeaterMode
+};
+
+static_assert(sizeof(HistorySample) == 26, "HistorySample must be 26 bytes");
+
+struct StreamSnapshot {
+  size_t   startIdx;
+  size_t   totalRows;
+  uint32_t generation;
+  Recipe   recipe;
+};
+
+class HistoryRingBuffer {
+ public:
+  HistoryRingBuffer()
+      : head_(0),
+        count_(0),
+        generation_(1),
+        logStartMs_(0),
+        metaRecipe_(makeDefaultRecipe()),
+        mux_(portMUX_INITIALIZER_UNLOCKED) {}
+
+  void clear(uint32_t nowMs, const Recipe& r) {
+    portENTER_CRITICAL(&mux_);
+    head_ = 0;
+    count_ = 0;
+    ++generation_;
+    logStartMs_ = nowMs;
+    metaRecipe_ = r;
+    portEXIT_CRITICAL(&mux_);
+  }
+
+  void updateRecipeMeta(const Recipe& r) {
+    portENTER_CRITICAL(&mux_);
+    metaRecipe_ = r;
+    portEXIT_CRITICAL(&mux_);
+  }
+
+  float logTimeSec(uint32_t nowMs) {
+    uint32_t startMs = 0;
+    portENTER_CRITICAL(&mux_);
+    startMs = logStartMs_;
+    portEXIT_CRITICAL(&mux_);
+    return static_cast<float>(nowMs - startMs) / 1000.0f;
+  }
+
+  void getMeta(uint32_t& genOut, uint16_t& countOut, uint32_t& startMsOut) {
+    portENTER_CRITICAL(&mux_);
+    genOut = generation_;
+    countOut = static_cast<uint16_t>(count_);
+    startMsOut = logStartMs_;
+    portEXIT_CRITICAL(&mux_);
+  }
+
+  uint32_t generation() {
+    uint32_t g = 0;
+    portENTER_CRITICAL(&mux_);
+    g = generation_;
+    portEXIT_CRITICAL(&mux_);
+    return g;
+  }
+
+  void push(const TelemetryPacket& t, float logTimeS) {
+    HistorySample s{};
+    s.timeDeciS   = clampU32FromFloat(logTimeS * 10.0f, 0xFFFFFFFFUL);
+    s.forceN_x100 = clampI32FromFloat(t.forceN * 100.0f, -2147483640.0f, 2147483640.0f);
+    s.posUm       = clampI32FromFloat(t.posMm * 1000.0f, -2147483640.0f, 2147483640.0f);
+    s.topC_x100   = clampI16FromFloat(t.topTempC * 100.0f);
+    s.botC_x100   = clampI16FromFloat(t.botTempC * 100.0f);
+    s.pwmTop_x10  = clampU16FromFloat(t.pwmTopPct * 10.0f, 1000.0f);
+    s.pwmBot_x10  = clampU16FromFloat(t.pwmBotPct * 10.0f, 1000.0f);
+    s.dxdt_x10000 = clampI16FromFloat(t.dxdtMmS * 10000.0f);
+    s.dFdt_x10    = clampI16FromFloat(t.dFdtNS * 10.0f);
+    s.state       = static_cast<uint8_t>(t.state);
+    s.heaterMode  = t.recipe.heaterMode;
+
+    portENTER_CRITICAL(&mux_);
+    buf_[head_] = s;
+    head_ = (head_ + 1U) % HISTORY_CAPACITY;
+    if (count_ < HISTORY_CAPACITY) {
+      ++count_;
+    }
+    portEXIT_CRITICAL(&mux_);
+  }
+
+  StreamSnapshot takeSnapshot() {
+    StreamSnapshot snap{};
+    portENTER_CRITICAL(&mux_);
+    snap.startIdx = (head_ + HISTORY_CAPACITY - count_) % HISTORY_CAPACITY;
+    snap.totalRows = count_;
+    snap.generation = generation_;
+    snap.recipe = metaRecipe_;
+    portEXIT_CRITICAL(&mux_);
+    return snap;
+  }
+
+  size_t copyBatch(const StreamSnapshot& snap,
+                   size_t cursor,
+                   HistorySample* outBatch,
+                   size_t maxBatch,
+                   bool& genMismatch) {
+    genMismatch = false;
+    size_t copied = 0;
+    portENTER_CRITICAL(&mux_);
+    if (generation_ != snap.generation) {
+      genMismatch = true;
+    } else if (cursor < snap.totalRows) {
+      size_t avail = snap.totalRows - cursor;
+      copied = (avail < maxBatch) ? avail : maxBatch;
+      for (size_t i = 0; i < copied; ++i) {
+        const size_t idx = (snap.startIdx + cursor + i) % HISTORY_CAPACITY;
+        outBatch[i] = buf_[idx];
+      }
+    }
+    portEXIT_CRITICAL(&mux_);
+    return copied;
+  }
+
+  static size_t formatHeaderBlock(const Recipe& r, char* dst, size_t dstLen) {
+    const int n = snprintf(
+        dst, dstLen,
+        "# embossTemp=%.1f C\n"
+        "# demoldTemp=%.1f C\n"
+        "# targetForce=%.1f N\n"
+        "# processMode=%s\n"
+        "# coolingMode=%s\n"
+        "# heaterMode=%s\n"
+        "# HX711_CAL_FACTOR_N=%.4f\n"
+        "time_s,state,top_C,bot_C,pwm_top,pwm_bot,force_N,pos_mm,dxdt,dFdt,heater_mode\n",
+        r.embossTempC,
+        r.demoldTempC,
+        r.targetForceN,
+        processModeToStr(r.processMode),
+        coolingModeToStr(r.coolingMode),
+        heaterModeToStr(r.heaterMode),
+        HX711_CAL_FACTOR_N);
+    if (n < 0) return 0;
+    return (static_cast<size_t>(n) >= dstLen) ? (dstLen - 1) : static_cast<size_t>(n);
+  }
+
+  static size_t formatCsvRow(const HistorySample& s, char* dst, size_t dstLen) {
+    const int n = snprintf(
+        dst, dstLen,
+        "%.1f,%s,%.2f,%.2f,%.1f,%.1f,%.2f,%.3f,%.4f,%.1f,%s\n",
+        static_cast<float>(s.timeDeciS) / 10.0f,
+        fsmStateToStr(static_cast<FsmState>(s.state)),
+        static_cast<float>(s.topC_x100) / 100.0f,
+        static_cast<float>(s.botC_x100) / 100.0f,
+        static_cast<float>(s.pwmTop_x10) / 10.0f,
+        static_cast<float>(s.pwmBot_x10) / 10.0f,
+        static_cast<float>(s.forceN_x100) / 100.0f,
+        static_cast<float>(s.posUm) / 1000.0f,
+        static_cast<float>(s.dxdt_x10000) / 10000.0f,
+        static_cast<float>(s.dFdt_x10) / 10.0f,
+        heaterModeToStr(s.heaterMode));
+    if (n < 0) return 0;
+    return (static_cast<size_t>(n) >= dstLen) ? (dstLen - 1) : static_cast<size_t>(n);
+  }
+
+ private:
+  static int16_t clampI16FromFloat(float v) {
+    if (!isfinite(v)) return 0;
+    if (v > 32767.0f) return 32767;
+    if (v < -32768.0f) return -32768;
+    return static_cast<int16_t>(lroundf(v));
+  }
+
+  static uint16_t clampU16FromFloat(float v, float hi) {
+    if (!isfinite(v) || v < 0.0f) return 0;
+    if (v > hi) return static_cast<uint16_t>(hi);
+    return static_cast<uint16_t>(lroundf(v));
+  }
+
+  static int32_t clampI32FromFloat(float v, float lo, float hi) {
+    if (!isfinite(v)) return 0;
+    if (v < lo) return static_cast<int32_t>(lo);
+    if (v > hi) return static_cast<int32_t>(hi);
+    return static_cast<int32_t>(lroundf(v));
+  }
+
+  static uint32_t clampU32FromFloat(float v, uint32_t hi) {
+    if (!isfinite(v) || v < 0.0f) return 0;
+    if (v > static_cast<float>(hi)) return hi;
+    return static_cast<uint32_t>(lroundf(v));
+  }
+
+  HistorySample buf_[HISTORY_CAPACITY];
+  size_t        head_;
+  size_t        count_;
+  uint32_t      generation_;
+  uint32_t      logStartMs_;
+  Recipe        metaRecipe_;
+  portMUX_TYPE  mux_;
+};
+
+extern HistoryRingBuffer g_history;
+
+}  // namespace prod
