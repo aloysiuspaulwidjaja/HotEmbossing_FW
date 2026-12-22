@@ -66,7 +66,7 @@ inline int32_t mmToSteps(float mm) {
 // =============================================================================
 // 4. Thermistor & Thermal Safety Constants
 // =============================================================================
-constexpr float    V_RAIL_MV                 = 3120.0f;   // Measured live under USB + 24V
+constexpr float    V_RAIL_MV                 = 3160.0f;   // Measured live under independent power supply
 constexpr float    R_PULLUP_OHM              = 10000.0f;  // 10k 1% pull-up to 3.3V
 constexpr float    R0_OHM                    = 100000.0f; // 100k NTC @ 25 C
 constexpr float    T0_K                      = 298.15f;   // 25.0 C in Kelvin
@@ -77,7 +77,7 @@ constexpr uint8_t  NTC_AVG_SAMPLES           = 32;
 constexpr float    NTC_EMA_ALPHA             = 0.15f;
 
 constexpr float    THERM_FAULT_LOW_MV        = 100.0f;
-constexpr float    THERM_FAULT_HIGH_MV       = 3050.0f;   // Safely below 3120 mV rail
+constexpr float    THERM_FAULT_HIGH_MV       = 3100.0f;   // Safely below 3332 mV rail
 constexpr float    TEMP_OVERTEMP_C           = 170.0f;
 constexpr uint32_t THERM_SAMPLE_INTERVAL_MS  = 100UL;
 constexpr uint32_t MANUAL_HEATER_TIMEOUT_MS  = 300000UL;  // 5 minutes
@@ -87,7 +87,7 @@ constexpr uint32_t MANUAL_HEATER_TIMEOUT_MS  = 300000UL;  // 5 minutes
 // =============================================================================
 constexpr bool     DEFAULT_DIR_HIGH_IS_DOWN  = true;
 constexpr uint8_t  LIMIT_TRIGGER_STATE       = LOW;       // INPUT_PULLUP NO switch
-constexpr float    HX711_CAL_FACTOR_N        = 0.0f;      // counts/N (0 = uncalibrated)
+constexpr float    HX711_CAL_FACTOR_N        = -1484.9033f;
 constexpr long     DEFAULT_CONTACT_STOP_RAW  = 50000L;    // Conservative raw delta threshold
 
 // =============================================================================
