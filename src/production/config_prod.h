@@ -10,6 +10,8 @@
 
 namespace prod {
 
+constexpr const char* FW_VERSION = "V2.1.2";
+
 // =============================================================================
 // 1. Network, Task & Watchdog Configuration
 // =============================================================================
@@ -84,9 +86,12 @@ constexpr float    DONE_FAN_COOLDOWN_C    = 45.0f;
 // 4. HX711, Force Control & Overload Guards (SPEC.md)
 // =============================================================================
 constexpr float    FORCE_EMA_ALPHA          = 0.2f;
-constexpr float    FORCE_CONTACT_N          = 50.0f;
-constexpr float    FORCE_SOAK_BAND_N        = 15.0f;   // 50 +/- 15 N
-constexpr float    FORCE_EMBOSS_BAND_N      = 5.0f;    // target +/- 5 N
+constexpr float    FORCE_CONTACT_N          = 10.0f;
+constexpr float    FORCE_SOAK_TARGET_N      = 17.5f;   // 15.0 - 20.0 N gentle soak target
+constexpr float    FORCE_SOAK_BAND_N        = 2.5f;    // 17.5 +/- 2.5 N
+constexpr float    FORCE_COLLISION_N        = 65.0f;   // Height-independent hard collision guard
+constexpr uint32_t COLLISION_WINDOW_MS      = 500UL;   // Check within 500 ms after touchdown
+constexpr float    FORCE_EMBOSS_BAND_N      = 5.0f;    // Hold-onset window: target - 5 N
 constexpr float    FORCE_IDLE_JOG_STOP_N    = 100.0f;
 constexpr float    FORCE_OVERLOAD_N         = 1960.0f;
 constexpr uint8_t  FORCE_OVERLOAD_CONSEC    = 5;
@@ -105,10 +110,18 @@ constexpr uint8_t  BOOT_ZERO_SAMPLES        = 5;
 // =============================================================================
 constexpr float    APPROACH_SPEED_MM_S      = 1.0f;
 constexpr float    SOAK_FORCE_SPEED_MM_S    = 0.05f;
-constexpr float    EMBOSS_SPEED_FAST_MM_S   = 0.1f;    // |err| > 200 N
-constexpr float    EMBOSS_SPEED_MED_MM_S    = 0.03f;   // 60 - 200 N
-constexpr float    EMBOSS_SPEED_SLOW_MM_S   = 0.015f;  // 25 - 60 N
-constexpr float    EMBOSS_SPEED_FINE_MM_S   = 0.005f;  // |err| < 25 N
+// Stiffness-adaptive P-velocity force control (EMBOSS)
+constexpr float    EMBOSS_KEFF_INIT         = 1000.0f; // N/mm conservative initial stiffness
+constexpr float    EMBOSS_KEFF_MIN          = 300.0f;  // N/mm clamp min
+constexpr float    EMBOSS_KEFF_MAX          = 1500.0f; // N/mm clamp max
+constexpr float    EMBOSS_TAU_DES_S         = 1.2f;    // s desired first-order time constant
+constexpr float    EMBOSS_MIN_DX_MM         = 0.005f;  // mm min displacement for k_eff update
+constexpr float    EMBOSS_F1_FRAC           = 0.30f;   // 30% targetForce
+constexpr float    EMBOSS_F2_FRAC           = 0.70f;   // 70% targetForce
+constexpr float    EMBOSS_DEADBAND_N        = 2.0f;    // |err| <= 2 N -> v_cmd = 0
+constexpr float    EMBOSS_RELIEF_ERR_N      = -10.0f;  // err < -10 N -> relieve upward
+constexpr float    EMBOSS_VMAX_DOWN_MM_S    = 0.10f;   // max downward chase speed
+constexpr float    EMBOSS_VMAX_UP_MM_S      = 0.05f;   // max upward relief speed
 
 constexpr float    PEEL_DIST_MM             = 2.0f;
 constexpr float    PEEL_SLOW_SPEED_MM_S     = 0.1f;
@@ -167,6 +180,7 @@ enum FaultCode : uint8_t {
   FAULT_HX711_TIMEOUT,
   FAULT_AUTO_TARE_TIMEOUT,
   FAULT_PRE_TARE_LOAD,
+  FAULT_HARD_COLLISION,
   FAULT_HOMING_FAILED,
   FAULT_MAX_TRAVEL,
   FAULT_STEPPER_INIT
@@ -186,6 +200,7 @@ inline const char* faultCodeToStr(FaultCode f) {
     case FAULT_HX711_TIMEOUT:     return "HX711_TIMEOUT";
     case FAULT_AUTO_TARE_TIMEOUT: return "AUTO_TARE_TIMEOUT";
     case FAULT_PRE_TARE_LOAD:     return "PRE_TARE_LOAD";
+    case FAULT_HARD_COLLISION:    return "HARD_COLLISION";
     case FAULT_HOMING_FAILED:     return "HOMING_FAILED";
     case FAULT_MAX_TRAVEL:        return "MAX_TRAVEL";
     case FAULT_STEPPER_INIT:      return "STEPPER_INIT";

@@ -40,6 +40,12 @@ enum JogState : uint8_t {
   JOG_DOWN
 };
 
+enum FaultRetractMode : uint8_t {
+  RETRACT_NONE = 0,
+  RETRACT_5MM,
+  RETRACT_HOME
+};
+
 // FreeRTOS critical section mux for HX711
 portMUX_TYPE s_hxMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -120,11 +126,21 @@ uint16_t s_hxRateHz = 0;
 uint32_t s_hxRateWindowMs = 0;
 bool     s_doneCooldownActive = false;
 
-// Overload auto-retract state
-bool s_overloadRetractPending = false;
-bool s_overloadRetractMoving = false;
+// Overload / collision auto-retract state
+FaultRetractMode s_faultRetractMode = RETRACT_NONE;
+bool             s_overloadRetractPending = false;
+bool             s_overloadRetractMoving = false;
 
-// Emboss & Stress Relax tracking
+// Touchdown collision guard timer
+uint32_t s_touchdownMs = 0;
+
+// Emboss stiffness-adaptive P-velocity control & stress relax tracking
+float    s_kEff = EMBOSS_KEFF_INIT;
+float    s_kpForce = 1.0f / (EMBOSS_KEFF_INIT * EMBOSS_TAU_DES_S);
+bool     s_stiffF1Captured = false;
+bool     s_stiffLocked = false;
+float    s_stiffF1 = 0.0f;
+float    s_stiffX1 = 0.0f;
 bool     s_embossHoldActive = false;
 uint32_t s_embossHoldStartMs = 0;
 bool     s_adaptStableActive = false;
@@ -384,6 +400,14 @@ void enterState(FsmState next, uint32_t now, const char* msg) {
       // Clear 10 s regression ring buffers strictly on entry
       s_regPos.clear();
       s_regForce.clear();
+      // Reset stiffness-adaptive P-velocity controller to conservative initial guess
+      s_kEff = EMBOSS_KEFF_INIT;
+      s_kpForce = 1.0f / (EMBOSS_KEFF_INIT * EMBOSS_TAU_DES_S);
+      s_stiffF1Captured = false;
+      s_stiffLocked = false;
+      s_stiffF1 = 0.0f;
+      s_stiffX1 = 0.0f;
+      g_history.updateStiffnessMeta(s_kEff, s_kpForce);
       s_embossHoldActive = false;
       s_embossHoldStartMs = 0;
       s_holdOutOfBandConsec = 0;
@@ -441,7 +465,8 @@ void enterState(FsmState next, uint32_t now, const char* msg) {
   }
 }
 
-void enterFault(FaultCode code, const char* msg, uint32_t now, bool turnFanOn, bool autoRetract) {
+void enterFault(FaultCode code, const char* msg, uint32_t now, bool turnFanOn,
+                FaultRetractMode retractMode = RETRACT_NONE) {
   // Always kill heaters immediately
   killHeaters();
   stopMotionImmediate();
@@ -456,13 +481,9 @@ void enterFault(FaultCode code, const char* msg, uint32_t now, bool turnFanOn, b
   }
 
   s_faultCode = code;
-  if (autoRetract) {
-    s_overloadRetractPending = true;
-    s_overloadRetractMoving = false;
-  } else {
-    s_overloadRetractPending = false;
-    s_overloadRetractMoving = false;
-  }
+  s_faultRetractMode = retractMode;
+  s_overloadRetractPending = (retractMode != RETRACT_NONE);
+  s_overloadRetractMoving = false;
 
   if (s_state != STATE_FAULT) {
     Serial.printf("[FAULT] %s: %s\n", faultCodeToStr(code), msg);
@@ -475,6 +496,7 @@ void triggerManualEstop(uint32_t now) {
   killHeaters();
   setFan(false);
   stopMotionImmediate();
+  s_faultRetractMode = RETRACT_NONE;
   s_overloadRetractPending = false;
   s_overloadRetractMoving = false;
   s_manualPreheat = false;
@@ -557,7 +579,7 @@ void pollHx711(uint32_t now) {
         const float preTareN = fabsf(static_cast<float>(avgRaw - s_bootHxZero) / HX711_CAL_FACTOR_N);
         if (preTareN > PRE_TARE_MAX_FORCE_N) {
           s_autoTareActive = false;
-          enterFault(FAULT_PRE_TARE_LOAD, "Platen loaded during tare", now, false, false);
+          enterFault(FAULT_PRE_TARE_LOAD, "Platen loaded during tare", now, false);
           return;
         }
       }
@@ -574,7 +596,7 @@ void pollHx711(uint32_t now) {
       if (s_autoTareActive) {
         s_autoTareActive = false;
         Serial.printf("[TARE] AUTO_TARE complete. Offset=%ld\n", s_hxOffset);
-        enterState(STATE_APPROACH, now, "Approaching mold at 1.0 mm/s (target 50 N)");
+        enterState(STATE_APPROACH, now, "Approaching mold at 1.0 mm/s (target 10 N)");
       } else {
         s_manualTareBusy = false;
         Serial.printf("[TARE] Manual tare complete. Offset=%ld\n", s_hxOffset);
@@ -598,7 +620,7 @@ void pollHx711(uint32_t now) {
   // Debounce hold corrections during EMBOSS hold (require 5 consecutive out-of-band samples)
   if (s_state == STATE_EMBOSS && s_embossHoldActive) {
     const float err = s_recipe.targetForceN - s_forceMedianN;
-    if (fabsf(err) > FORCE_EMBOSS_BAND_N) {
+    if (err > EMBOSS_DEADBAND_N || err < EMBOSS_RELIEF_ERR_N) {
       const int8_t dir = (err > 0.0f) ? 1 : -1;
       if (dir == s_holdOutOfBandDir) {
         if (s_holdOutOfBandConsec < 255) {
@@ -626,8 +648,8 @@ void pollHx711(uint32_t now) {
       }
       if (s_overloadConsec >= FORCE_OVERLOAD_CONSEC) {
         enterFault(FAULT_FORCE_OVERLOAD,
-                   "Force overload (>1960 N x2) — heaters OFF, auto-retracting 5 mm UP",
-                   now, false, true);
+                   "Force overload (>1960 N x5) — heaters OFF, auto-retracting 5 mm UP",
+                   now, false, RETRACT_5MM);
       }
     } else {
       s_overloadConsec = 0;
@@ -718,11 +740,11 @@ void handleCommand(const ControlCommand& cmd, uint32_t now) {
         return;
       }
       if (s_stepper == nullptr) {
-        enterFault(FAULT_STEPPER_INIT, "Stepper driver not initialized", now, false, false);
+        enterFault(FAULT_STEPPER_INIT, "Stepper driver not initialized", now, false);
         return;
       }
       if (s_ntcTop.isFault() || s_ntcBot.isFault()) {
-        enterFault(FAULT_THERM_SENSOR, "Thermistor fault prevents cycle start", now, false, false);
+        enterFault(FAULT_THERM_SENSOR, "Thermistor fault prevents cycle start", now, false);
         return;
       }
       Recipe next = cmd.recipe;
@@ -772,7 +794,7 @@ void handleCommand(const ControlCommand& cmd, uint32_t now) {
         return;
       }
       if (s_stepper == nullptr) {
-        enterFault(FAULT_STEPPER_INIT, "Stepper driver not initialized", now, false, false);
+        enterFault(FAULT_STEPPER_INIT, "Stepper driver not initialized", now, false);
         return;
       }
       s_cycleActive = false;
@@ -960,7 +982,7 @@ void runSafetyInterlocks(uint32_t now) {
       if (s_state != STATE_FAULT || s_faultCode != FAULT_THERM_SENSOR) {
         enterFault(FAULT_THERM_SENSOR,
                    "Thermistor open/short (<100 mV or >3050 mV)",
-                   now, false, false);
+                   now, false);
       }
       return;
     }
@@ -969,7 +991,7 @@ void runSafetyInterlocks(uint32_t now) {
     const float tBot = s_ntcBot.tempC();
     if (isnan(tTop) || isinf(tTop) || isnan(tBot) || isinf(tBot)) {
       if (s_state != STATE_FAULT || s_faultCode != FAULT_THERM_MATH) {
-        enterFault(FAULT_THERM_MATH, "Thermistor math fault", now, false, false);
+        enterFault(FAULT_THERM_MATH, "Thermistor math fault", now, false);
       }
       return;
     }
@@ -978,7 +1000,7 @@ void runSafetyInterlocks(uint32_t now) {
       if (s_state != STATE_FAULT || s_faultCode != FAULT_OVERTEMP) {
         enterFault(FAULT_OVERTEMP,
                    "Hard over-temperature cutoff (>= 170.0 C)",
-                   now, true, false);
+                   now, true);
       }
       return;
     }
@@ -989,7 +1011,7 @@ void runSafetyInterlocks(uint32_t now) {
       (now - s_tareLastSampleMs > AUTO_TARE_TIMEOUT_MS)) {
     s_autoTareActive = false;
     s_manualTareBusy = false;
-    enterFault(FAULT_HX711_TIMEOUT, "HX711 sensor timeout", now, false, false);
+    enterFault(FAULT_HX711_TIMEOUT, "HX711 sensor timeout", now, false);
     return;
   }
 
@@ -998,7 +1020,7 @@ void runSafetyInterlocks(uint32_t now) {
     const bool stale = (!s_hxEverReady && (now - s_stateEnterMs > HX711_WATCHDOG_MS)) ||
                        (s_hxEverReady && (now - s_lastHxReadyMs > HX711_WATCHDOG_MS));
     if (stale) {
-      enterFault(FAULT_HX711_TIMEOUT, "HX711 sensor timeout", now, false, false);
+      enterFault(FAULT_HX711_TIMEOUT, "HX711 sensor timeout", now, false);
       return;
     }
   }
@@ -1072,11 +1094,11 @@ void updateThermalPid(uint32_t now) {
     setHeatersRaw(uTop, uBot);
 
     if (topEn && s_runawayTop.update(true, sp, tTop, uTop, now)) {
-      enterFault(FAULT_THERMAL_RUNAWAY, "TOP platen thermal runaway guard tripped", now, false, false);
+      enterFault(FAULT_THERMAL_RUNAWAY, "TOP platen thermal runaway guard tripped", now, false);
       return;
     }
     if (botEn && s_runawayBot.update(true, sp, tBot, uBot, now)) {
-      enterFault(FAULT_THERMAL_RUNAWAY, "BOT platen thermal runaway guard tripped", now, false, false);
+      enterFault(FAULT_THERMAL_RUNAWAY, "BOT platen thermal runaway guard tripped", now, false);
       return;
     }
   } else {
@@ -1091,32 +1113,34 @@ void updateThermalPid(uint32_t now) {
 // =============================================================================
 void applyEmbossForceControl(float targetN) {
   const float err = targetN - s_forceMedianN;
-  const float absErr = fabsf(err);
 
-  if (absErr <= FORCE_EMBOSS_BAND_N) {
+  // Deadband: stepper silent within +/- 2.0 N
+  if (fabsf(err) <= EMBOSS_DEADBAND_N) {
     driveTaperedForce(0, 0.0f);
     return;
   }
 
-  // While holding in EMBOSS, ignore transient glitches (< 5 consecutive out-of-band samples)
+  // Unidirectional downward chase unless force exceeds target by > 10.0 N (err < -10.0 N)
+  if (err < 0.0f && err >= EMBOSS_RELIEF_ERR_N) {
+    driveTaperedForce(0, 0.0f);
+    return;
+  }
+
+  // While holding in EMBOSS, ignore transient EMI glitches (< 5 consecutive out-of-band samples)
   if (s_state == STATE_EMBOSS && s_embossHoldActive &&
       s_holdOutOfBandConsec < FORCE_HOLD_DEBOUNCE_CONSEC) {
     driveTaperedForce(0, 0.0f);
     return;
   }
 
-  float speedMmS = EMBOSS_SPEED_FINE_MM_S;
-  if (absErr > 200.0f) {
-    speedMmS = EMBOSS_SPEED_FAST_MM_S;
-  } else if (absErr >= 60.0f) {
-    speedMmS = EMBOSS_SPEED_MED_MM_S;
-  } else if (absErr >= 25.0f) {
-    speedMmS = EMBOSS_SPEED_SLOW_MM_S;
+  if (err > EMBOSS_DEADBAND_N) {
+    const float vCmd = clampF(s_kpForce * err, 0.0f, EMBOSS_VMAX_DOWN_MM_S);
+    driveTaperedForce(1, vCmd);
   } else {
-    speedMmS = EMBOSS_SPEED_FINE_MM_S;
+    // err < EMBOSS_RELIEF_ERR_N (-10.0 N): relieve upward
+    const float vCmd = clampF(s_kpForce * fabsf(err), 0.0f, EMBOSS_VMAX_UP_MM_S);
+    driveTaperedForce(-1, vCmd);
   }
-
-  driveTaperedForce((err > 0.0f) ? 1 : -1, speedMmS);
 }
 
 // =============================================================================
@@ -1149,7 +1173,7 @@ void updateFsm(uint32_t now) {
 
     case STATE_HOMING: {
       if (s_stepper == nullptr) {
-        enterFault(FAULT_STEPPER_INIT, "Stepper lost during homing", now, false, false);
+        enterFault(FAULT_STEPPER_INIT, "Stepper lost during homing", now, false);
         break;
       }
       switch (s_homeSub) {
@@ -1160,7 +1184,7 @@ void updateFsm(uint32_t now) {
             if (s_stepper->move(-mmToSteps(HOME_MAX_TRAVEL_MM)) == MOVE_OK) {
               s_homeMoveIssued = true;
             } else {
-              enterFault(FAULT_HOMING_FAILED, "Homing fast seek move() failed", now, false, false);
+              enterFault(FAULT_HOMING_FAILED, "Homing fast seek move() failed", now, false);
             }
           } else {
             if (!s_homeStopTrig && isTopLimitTriggered()) {
@@ -1173,7 +1197,7 @@ void updateFsm(uint32_t now) {
                 s_homeStopTrig = false;
                 s_homeSub = HOME_BACKOFF_INITIAL;
               } else {
-                enterFault(FAULT_HOMING_FAILED, "Top limit not found within HOME_MAX_TRAVEL_MM", now, false, false);
+                enterFault(FAULT_HOMING_FAILED, "Top limit not found within HOME_MAX_TRAVEL_MM", now, false);
               }
             }
           }
@@ -1187,7 +1211,7 @@ void updateFsm(uint32_t now) {
               if (s_stepper->move(mmToSteps(HOME_BACKOFF_MM)) == MOVE_OK) {
                 s_homeMoveIssued = true;
               } else {
-                enterFault(FAULT_HOMING_FAILED, "Homing backoff move() failed", now, false, false);
+                enterFault(FAULT_HOMING_FAILED, "Homing backoff move() failed", now, false);
               }
             }
           } else if (!s_stepper->isRunning()) {
@@ -1205,7 +1229,7 @@ void updateFsm(uint32_t now) {
               if (s_stepper->move(-mmToSteps(HOME_SLOW_MAX_TRAVEL_MM)) == MOVE_OK) {
                 s_homeMoveIssued = true;
               } else {
-                enterFault(FAULT_HOMING_FAILED, "Homing slow seek move() failed", now, false, false);
+                enterFault(FAULT_HOMING_FAILED, "Homing slow seek move() failed", now, false);
               }
             }
           } else {
@@ -1219,7 +1243,7 @@ void updateFsm(uint32_t now) {
                 s_homeStopTrig = false;
                 s_homeSub = HOME_FINAL_BACKOFF;
               } else {
-                enterFault(FAULT_HOMING_FAILED, "Slow re-touch missed top limit", now, false, false);
+                enterFault(FAULT_HOMING_FAILED, "Slow re-touch missed top limit", now, false);
               }
             }
           }
@@ -1233,7 +1257,7 @@ void updateFsm(uint32_t now) {
               if (s_stepper->move(mmToSteps(HOME_BACKOFF_MM)) == MOVE_OK) {
                 s_homeMoveIssued = true;
               } else {
-                enterFault(FAULT_HOMING_FAILED, "Homing final backoff failed", now, false, false);
+                enterFault(FAULT_HOMING_FAILED, "Homing final backoff failed", now, false);
               }
             }
           } else if (!s_stepper->isRunning()) {
@@ -1254,7 +1278,7 @@ void updateFsm(uint32_t now) {
 
     case STATE_PREHEAT: {
       if (now - s_stateEnterMs >= PREHEAT_TIMEOUT_MS) {
-        enterFault(FAULT_PREHEAT_TIMEOUT, "PREHEAT timeout (15 min)", now, false, false);
+        enterFault(FAULT_PREHEAT_TIMEOUT, "PREHEAT timeout (15 min)", now, false);
         break;
       }
       if (s_manualTareBusy) {
@@ -1283,14 +1307,22 @@ void updateFsm(uint32_t now) {
       break;
 
     case STATE_APPROACH:
-      // Fast 3-sample median contact detection at 50 N
+      // Height-independent aluminum collision guard
+      if (isHxCalibrated() && s_forceMedianN > FORCE_COLLISION_N) {
+        enterFault(FAULT_HARD_COLLISION,
+                   "HARD_COLLISION (>65 N on approach) — retracting home",
+                   now, false, RETRACT_HOME);
+        break;
+      }
+      // Soft touchdown trigger at 10 N (3-sample median fast path)
       if (s_forceMedianN >= FORCE_CONTACT_N) {
         stopMotionImmediate();
-        enterState(STATE_SOAK, now, "Contact (50 N) detected — thermal soak started");
+        s_touchdownMs = now;
+        enterState(STATE_SOAK, now, "Soft contact (10 N) detected — thermal soak started");
         break;
       }
       if (currentPosMm() >= MAX_TRAVEL_MM) {
-        enterFault(FAULT_MAX_TRAVEL, "MAX_TRAVEL_MM reached during APPROACH without 50 N contact", now, false, false);
+        enterFault(FAULT_MAX_TRAVEL, "MAX_TRAVEL_MM reached during APPROACH without 10 N contact", now, false);
         break;
       }
       if (s_stepper != nullptr && !s_stepper->isRunning()) {
@@ -1303,28 +1335,61 @@ void updateFsm(uint32_t now) {
       break;
 
     case STATE_SOAK: {
-      // Maintain 50 +/- 15 N with upward thermal-expansion relief
-      if (s_forceMedianN > (FORCE_CONTACT_N + FORCE_SOAK_BAND_N)) {
+      // Height-independent aluminum collision guard within 500 ms after touchdown
+      if (isHxCalibrated() && (now - s_touchdownMs <= COLLISION_WINDOW_MS) &&
+          s_forceMedianN > FORCE_COLLISION_N) {
+        enterFault(FAULT_HARD_COLLISION,
+                   "HARD_COLLISION (>65 N settling spike) — retracting home",
+                   now, false, RETRACT_HOME);
+        break;
+      }
+      // Maintain gentle 17.5 +/- 2.5 N (15.0 - 20.0 N) with upward thermal-expansion relief
+      if (s_forceMedianN > (FORCE_SOAK_TARGET_N + FORCE_SOAK_BAND_N)) {
         driveTaperedForce(-1, SOAK_FORCE_SPEED_MM_S);
-      } else if (s_forceMedianN < (FORCE_CONTACT_N - FORCE_SOAK_BAND_N)) {
+      } else if (s_forceMedianN < (FORCE_SOAK_TARGET_N - FORCE_SOAK_BAND_N)) {
         driveTaperedForce(1, SOAK_FORCE_SPEED_MM_S);
       } else {
         driveTaperedForce(0, 0.0f);
       }
 
       if ((now - s_stateEnterMs) >= (s_recipe.soakTimeS * 1000UL)) {
-        enterState(STATE_EMBOSS, now, "EMBOSS: ramping force to target setpoint");
+        enterState(STATE_EMBOSS, now, "EMBOSS: stiffness-adaptive force ramp");
       }
       break;
     }
 
     case STATE_EMBOSS: {
+      // Self-tuning effective stiffness estimation during initial ramp (lock once per cycle)
+      if (!s_stiffLocked) {
+        const float f1Trig = EMBOSS_F1_FRAC * s_recipe.targetForceN;
+        const float f2Trig = EMBOSS_F2_FRAC * s_recipe.targetForceN;
+        if (!s_stiffF1Captured && s_forceMedianN >= f1Trig) {
+          s_stiffF1Captured = true;
+          s_stiffF1 = s_forceMedianN;
+          s_stiffX1 = currentPosMm();
+        } else if (s_stiffF1Captured && s_forceMedianN >= f2Trig) {
+          const float dx = currentPosMm() - s_stiffX1;
+          if (dx >= EMBOSS_MIN_DX_MM) {
+            s_kEff = clampF((s_forceMedianN - s_stiffF1) / dx, EMBOSS_KEFF_MIN, EMBOSS_KEFF_MAX);
+          } else {
+            s_kEff = EMBOSS_KEFF_INIT;
+          }
+          s_kpForce = 1.0f / (s_kEff * EMBOSS_TAU_DES_S);
+          s_stiffLocked = true;
+          g_history.updateStiffnessMeta(s_kEff, s_kpForce);
+          Serial.printf("[STIFF] Locked k_eff=%.2f N/mm, Kp=%.6f mm/(s*N) (dx=%.4f mm, dF=%.1f N)\n",
+                        s_kEff, s_kpForce, dx, s_forceMedianN - s_stiffF1);
+        }
+      }
+
       applyEmbossForceControl(s_recipe.targetForceN);
 
       if (!s_embossHoldActive) {
         if (s_forceMedianN >= (s_recipe.targetForceN - FORCE_EMBOSS_BAND_N)) {
           s_embossHoldActive = true;
           s_embossHoldStartMs = now;
+          // Clean hold-onset reset so initial ramp velocity never contaminates |dx/dt|
+          s_regPos.clear();
           s_holdOutOfBandConsec = 0;
           s_holdOutOfBandDir = 0;
           s_adaptStableActive = false;
@@ -1393,7 +1458,7 @@ void updateFsm(uint32_t now) {
 
     case STATE_COOLING: {
       if (now - s_stateEnterMs >= COOLING_TIMEOUT_MS) {
-        enterFault(FAULT_COOLING_TIMEOUT, "COOLING timeout (30 min)", now, true, false);
+        enterFault(FAULT_COOLING_TIMEOUT, "COOLING timeout (30 min)", now, true);
         break;
       }
 
@@ -1414,7 +1479,7 @@ void updateFsm(uint32_t now) {
 
     case STATE_DEMOLD_PEEL: {
       if (s_stepper == nullptr) {
-        enterFault(FAULT_STEPPER_INIT, "Stepper lost during demold peel", now, false, false);
+        enterFault(FAULT_STEPPER_INIT, "Stepper lost during demold peel", now, false);
         break;
       }
       // Halt immediately on top limit switch for any upward move
@@ -1475,28 +1540,37 @@ void updateFsm(uint32_t now) {
       break;
 
     case STATE_FAULT:
-      // Handle automatic 5.0 mm UP retract after force overload ONLY
+      // Handle automatic retract after force overload (5 mm UP) or hard collision (home 0.0 mm)
       if (s_overloadRetractPending && s_stepper != nullptr) {
         if (isTopLimitTriggered()) {
           stopMotionImmediate();
           s_overloadRetractPending = false;
           s_overloadRetractMoving = false;
-          setStatusMsg("Overload retract stopped at top limit — FAULT latched");
+          s_faultRetractMode = RETRACT_NONE;
+          setStatusMsg("Fault retract stopped at top limit — FAULT latched");
         } else if (!s_overloadRetractMoving) {
           if (!s_stepper->isRunning()) {
             s_stepper->setSpeedInHz(mmPerSecToHz(OVERLOAD_RETRACT_SPEED_MM_S));
             s_stepper->setAcceleration(STEPPER_ACCEL_STEPS_S2);
-            if (s_stepper->move(-mmToSteps(OVERLOAD_RETRACT_MM)) == MOVE_OK) {
+            const MoveResultCode rc = (s_faultRetractMode == RETRACT_HOME)
+                                          ? s_stepper->moveTo(0)
+                                          : s_stepper->move(-mmToSteps(OVERLOAD_RETRACT_MM));
+            if (rc == MOVE_OK) {
               s_overloadRetractMoving = true;
             } else {
               s_overloadRetractPending = false;
-              setStatusMsg("Overload retract move() failed — FAULT latched");
+              s_faultRetractMode = RETRACT_NONE;
+              setStatusMsg("Fault retract move() failed — FAULT latched");
             }
           }
         } else if (!s_stepper->isRunning()) {
+          const bool wasHome = (s_faultRetractMode == RETRACT_HOME);
           s_overloadRetractPending = false;
           s_overloadRetractMoving = false;
-          setStatusMsg("Overload retract complete (5 mm UP) — FAULT latched");
+          s_faultRetractMode = RETRACT_NONE;
+          setStatusMsg(wasHome
+                           ? "HARD_COLLISION retracted to home (0.0 mm) — FAULT latched"
+                           : "Overload retract complete (5 mm UP) — FAULT latched");
         }
       }
       break;

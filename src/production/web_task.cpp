@@ -319,7 +319,7 @@ void onWsEvent(AsyncWebSocket* /*server*/,
 struct CsvStreamState {
   StreamSnapshot snap;
   size_t         cursor;
-  char           headerBuf[448];
+  char           headerBuf[640];
   size_t         headerLen;
   size_t         headerOffset;
 };
@@ -419,7 +419,7 @@ void initWebServer() {
     state->cursor = 0;
     state->headerOffset = 0;
     state->headerLen = HistoryRingBuffer::formatHeaderBlock(
-        state->snap.recipe, state->headerBuf, sizeof(state->headerBuf));
+        state->snap, state->headerBuf, sizeof(state->headerBuf));
 
     AsyncWebServerResponse* response = request->beginChunkedResponse(
         "text/csv",

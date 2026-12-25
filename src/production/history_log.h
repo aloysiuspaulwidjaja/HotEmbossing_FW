@@ -11,7 +11,7 @@
 
 namespace prod {
 
-// Compact packed sample (26 bytes x 2400 = 62,400 bytes static RAM, zero heap)
+// Compact packed sample (30 bytes x 2400 = 72,000 bytes static RAM, zero heap)
 struct __attribute__((packed)) HistorySample {
   uint32_t timeDeciS;     // logTime_s * 10
   int32_t  forceN_x100;   // force_N * 100
@@ -20,19 +20,21 @@ struct __attribute__((packed)) HistorySample {
   int16_t  botC_x100;     // bot_C * 100
   uint16_t pwmTop_x10;    // pwm_top * 10
   uint16_t pwmBot_x10;    // pwm_bot * 10
-  int16_t  dxdt_x10000;   // dxdt * 10000 (+/- 3.2767 mm/s)
-  int16_t  dFdt_x10;      // dFdt * 10 (+/- 3276.7 N/s)
+  int32_t  dxdt_x100000;  // dxdt * 100000 (full 5-decimal precision)
+  int32_t  dFdt_x1000;    // dFdt * 1000 (full 3-decimal precision)
   uint8_t  state;         // FsmState
   uint8_t  heaterMode;    // HeaterMode
 };
 
-static_assert(sizeof(HistorySample) == 26, "HistorySample must be 26 bytes");
+static_assert(sizeof(HistorySample) == 30, "HistorySample must be 30 bytes");
 
 struct StreamSnapshot {
   size_t   startIdx;
   size_t   totalRows;
   uint32_t generation;
   Recipe   recipe;
+  float    kEff;
+  float    kp;
 };
 
 class HistoryRingBuffer {
@@ -43,6 +45,8 @@ class HistoryRingBuffer {
         generation_(1),
         logStartMs_(0),
         metaRecipe_(makeDefaultRecipe()),
+        metaKEff_(EMBOSS_KEFF_INIT),
+        metaKp_(1.0f / (EMBOSS_KEFF_INIT * EMBOSS_TAU_DES_S)),
         mux_(portMUX_INITIALIZER_UNLOCKED) {}
 
   void clear(uint32_t nowMs, const Recipe& r) {
@@ -52,12 +56,21 @@ class HistoryRingBuffer {
     ++generation_;
     logStartMs_ = nowMs;
     metaRecipe_ = r;
+    metaKEff_ = EMBOSS_KEFF_INIT;
+    metaKp_ = 1.0f / (EMBOSS_KEFF_INIT * EMBOSS_TAU_DES_S);
     portEXIT_CRITICAL(&mux_);
   }
 
   void updateRecipeMeta(const Recipe& r) {
     portENTER_CRITICAL(&mux_);
     metaRecipe_ = r;
+    portEXIT_CRITICAL(&mux_);
+  }
+
+  void updateStiffnessMeta(float kEff, float kp) {
+    portENTER_CRITICAL(&mux_);
+    metaKEff_ = kEff;
+    metaKp_ = kp;
     portEXIT_CRITICAL(&mux_);
   }
 
@@ -94,10 +107,10 @@ class HistoryRingBuffer {
     s.botC_x100   = clampI16FromFloat(t.botTempC * 100.0f);
     s.pwmTop_x10  = clampU16FromFloat(t.pwmTopPct * 10.0f, 1000.0f);
     s.pwmBot_x10  = clampU16FromFloat(t.pwmBotPct * 10.0f, 1000.0f);
-    s.dxdt_x10000 = clampI16FromFloat(t.dxdtMmS * 10000.0f);
-    s.dFdt_x10    = clampI16FromFloat(t.dFdtNS * 10.0f);
-    s.state       = static_cast<uint8_t>(t.state);
-    s.heaterMode  = t.recipe.heaterMode;
+    s.dxdt_x100000 = clampI32FromFloat(t.dxdtMmS * 100000.0f, -2147483640.0f, 2147483640.0f);
+    s.dFdt_x1000   = clampI32FromFloat(t.dFdtNS * 1000.0f, -2147483640.0f, 2147483640.0f);
+    s.state        = static_cast<uint8_t>(t.state);
+    s.heaterMode   = t.recipe.heaterMode;
 
     portENTER_CRITICAL(&mux_);
     buf_[head_] = s;
@@ -115,6 +128,8 @@ class HistoryRingBuffer {
     snap.totalRows = count_;
     snap.generation = generation_;
     snap.recipe = metaRecipe_;
+    snap.kEff = metaKEff_;
+    snap.kp = metaKp_;
     portEXIT_CRITICAL(&mux_);
     return snap;
   }
@@ -141,23 +156,38 @@ class HistoryRingBuffer {
     return copied;
   }
 
-  static size_t formatHeaderBlock(const Recipe& r, char* dst, size_t dstLen) {
+  static size_t formatHeaderBlock(const StreamSnapshot& snap, char* dst, size_t dstLen) {
+    const Recipe& r = snap.recipe;
     const int n = snprintf(
         dst, dstLen,
+        "# fwVersion=%s\n"
         "# embossTemp=%.1f C\n"
         "# demoldTemp=%.1f C\n"
         "# targetForce=%.1f N\n"
         "# processMode=%s\n"
         "# coolingMode=%s\n"
         "# heaterMode=%s\n"
+        "# soakTime=%lu s\n"
+        "# embossMin=%lu s\n"
+        "# dxdtExit=%.5f mm/s\n"
+        "# dFdtExit=%.3f N/s\n"
+        "# kEff_N_mm=%.2f\n"
+        "# Kp_mm_s_N=%.6f\n"
         "# HX711_CAL_FACTOR_N=%.4f\n"
         "time_s,state,top_C,bot_C,pwm_top,pwm_bot,force_N,pos_mm,dxdt,dFdt,heater_mode\n",
+        FW_VERSION,
         r.embossTempC,
         r.demoldTempC,
         r.targetForceN,
         processModeToStr(r.processMode),
         coolingModeToStr(r.coolingMode),
         heaterModeToStr(r.heaterMode),
+        static_cast<unsigned long>(r.soakTimeS),
+        static_cast<unsigned long>(r.embossMinS),
+        r.dxdtThreshMmS,
+        r.dFdtThreshNS,
+        snap.kEff,
+        snap.kp,
         HX711_CAL_FACTOR_N);
     if (n < 0) return 0;
     return (static_cast<size_t>(n) >= dstLen) ? (dstLen - 1) : static_cast<size_t>(n);
@@ -166,7 +196,7 @@ class HistoryRingBuffer {
   static size_t formatCsvRow(const HistorySample& s, char* dst, size_t dstLen) {
     const int n = snprintf(
         dst, dstLen,
-        "%.1f,%s,%.2f,%.2f,%.1f,%.1f,%.2f,%.3f,%.4f,%.1f,%s\n",
+        "%.1f,%s,%.2f,%.2f,%.1f,%.1f,%.2f,%.3f,%.5f,%.3f,%s\n",
         static_cast<float>(s.timeDeciS) / 10.0f,
         fsmStateToStr(static_cast<FsmState>(s.state)),
         static_cast<float>(s.topC_x100) / 100.0f,
@@ -175,8 +205,8 @@ class HistoryRingBuffer {
         static_cast<float>(s.pwmBot_x10) / 10.0f,
         static_cast<float>(s.forceN_x100) / 100.0f,
         static_cast<float>(s.posUm) / 1000.0f,
-        static_cast<float>(s.dxdt_x10000) / 10000.0f,
-        static_cast<float>(s.dFdt_x10) / 10.0f,
+        static_cast<float>(s.dxdt_x100000) / 100000.0f,
+        static_cast<float>(s.dFdt_x1000) / 1000.0f,
         heaterModeToStr(s.heaterMode));
     if (n < 0) return 0;
     return (static_cast<size_t>(n) >= dstLen) ? (dstLen - 1) : static_cast<size_t>(n);
@@ -215,6 +245,8 @@ class HistoryRingBuffer {
   uint32_t      generation_;
   uint32_t      logStartMs_;
   Recipe        metaRecipe_;
+  float         metaKEff_;
+  float         metaKp_;
   portMUX_TYPE  mux_;
 };
 
