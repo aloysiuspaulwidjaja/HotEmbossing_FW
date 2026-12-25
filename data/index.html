@@ -423,7 +423,7 @@
         </div>
         <div class="field">
           <label for="inDfdt">|dF/dt| Exit (N/s)</label>
-          <input id="inDfdt" type="number" step="0.1" min="0.05" max="100" value="1.5">
+          <input id="inDfdt" type="number" step="0.01" min="0.01" max="100" value="0.10">
         </div>
       </div>
 
@@ -610,7 +610,7 @@
       r_max:    parseInt($("inRMax").value, 10)  || 300,
       r_fix:    parseInt($("inRFix").value, 10)  || 120,
       dxdt_th:  parseFloat($("inDxdt").value) || 0.002,
-      dfdt_th:  parseFloat($("inDfdt").value) || 1.5
+      dfdt_th:  parseFloat($("inDfdt").value) || 0.10
     };
   }
 
@@ -782,10 +782,13 @@
     $("btnAckDone").classList.toggle("hidden", !isDone);
 
     const idleOnlyBtns = [
-      "btnHome","btnPreheat","btnStopHeat","btnFanOn","btnFanOff",
+      "btnHome","btnPreheat","btnStopHeat",
       "btnJogU5","btnJogU1","btnJogD1","btnJogD5"
     ];
     idleOnlyBtns.forEach((id) => { $(id).disabled = !isIdle; });
+    const canFan = isIdle || isDone;
+    $("btnFanOn").disabled = !canFan;
+    $("btnFanOff").disabled = !canFan;
     $("btnTare").disabled = !canTare;
   }
 

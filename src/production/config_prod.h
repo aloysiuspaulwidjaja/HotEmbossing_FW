@@ -57,7 +57,7 @@ constexpr uint32_t DEFAULT_RELAX_MAX_S    = 300UL;
 constexpr uint32_t DEFAULT_RELAX_FIXED_S  = 120UL;
 
 constexpr float DEFAULT_DXDT_THRESH_MM_S  = 0.002f;
-constexpr float DEFAULT_DFDT_THRESH_N_S   = 1.5f;
+constexpr float DEFAULT_DFDT_THRESH_N_S   = 0.10f;
 
 // =============================================================================
 // 3. Thermal PID & Safety Thresholds (SPEC.md)
@@ -78,6 +78,7 @@ constexpr uint32_t RUNAWAY_WINDOW_MS      = 45000UL;    // 45 s
 constexpr float    RUNAWAY_MIN_RISE_C     = 2.0f;
 
 constexpr float    CLEAR_FAULT_MAX_TEMP_C = 160.0f;
+constexpr float    DONE_FAN_COOLDOWN_C    = 45.0f;
 
 // =============================================================================
 // 4. HX711, Force Control & Overload Guards (SPEC.md)
@@ -85,10 +86,11 @@ constexpr float    CLEAR_FAULT_MAX_TEMP_C = 160.0f;
 constexpr float    FORCE_EMA_ALPHA          = 0.2f;
 constexpr float    FORCE_CONTACT_N          = 50.0f;
 constexpr float    FORCE_SOAK_BAND_N        = 15.0f;   // 50 +/- 15 N
-constexpr float    FORCE_EMBOSS_BAND_N      = 20.0f;   // target +/- 20 N
+constexpr float    FORCE_EMBOSS_BAND_N      = 5.0f;    // target +/- 5 N
 constexpr float    FORCE_IDLE_JOG_STOP_N    = 100.0f;
 constexpr float    FORCE_OVERLOAD_N         = 1960.0f;
-constexpr uint8_t  FORCE_OVERLOAD_CONSEC    = 2;
+constexpr uint8_t  FORCE_OVERLOAD_CONSEC    = 5;
+constexpr uint8_t  FORCE_HOLD_DEBOUNCE_CONSEC = 5;
 constexpr float    OVERLOAD_RETRACT_MM      = 5.0f;
 constexpr float    OVERLOAD_RETRACT_SPEED_MM_S = 2.0f;
 
@@ -104,8 +106,9 @@ constexpr uint8_t  BOOT_ZERO_SAMPLES        = 5;
 constexpr float    APPROACH_SPEED_MM_S      = 1.0f;
 constexpr float    SOAK_FORCE_SPEED_MM_S    = 0.05f;
 constexpr float    EMBOSS_SPEED_FAST_MM_S   = 0.1f;    // |err| > 200 N
-constexpr float    EMBOSS_SPEED_MED_MM_S    = 0.03f;   // 50 - 200 N
-constexpr float    EMBOSS_SPEED_SLOW_MM_S   = 0.01f;   // |err| < 50 N
+constexpr float    EMBOSS_SPEED_MED_MM_S    = 0.03f;   // 60 - 200 N
+constexpr float    EMBOSS_SPEED_SLOW_MM_S   = 0.015f;  // 25 - 60 N
+constexpr float    EMBOSS_SPEED_FINE_MM_S   = 0.005f;  // |err| < 25 N
 
 constexpr float    PEEL_DIST_MM             = 2.0f;
 constexpr float    PEEL_SLOW_SPEED_MM_S     = 0.1f;
@@ -308,7 +311,7 @@ inline void sanitizeRecipe(Recipe& r) {
   r.relaxMaxS = clampU32(r.relaxMaxS, r.relaxMinS, 3600UL);
   r.relaxFixedS = clampU32(r.relaxFixedS, 5UL, 3600UL);
   r.dxdtThreshMmS = clampF(r.dxdtThreshMmS, 0.0001f, 0.5f);
-  r.dFdtThreshNS = clampF(r.dFdtThreshNS, 0.05f, 100.0f);
+  r.dFdtThreshNS = clampF(r.dFdtThreshNS, 0.01f, 100.0f);
 }
 
 struct ControlCommand {

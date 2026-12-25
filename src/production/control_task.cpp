@@ -113,6 +113,12 @@ uint32_t s_lastHxReadyMs = 0;
 float    s_forceMedianN = 0.0f;
 float    s_forceEmaN = 0.0f;
 uint8_t  s_overloadConsec = 0;
+uint8_t  s_holdOutOfBandConsec = 0;
+int8_t   s_holdOutOfBandDir = 0;
+uint16_t s_hxSampleCounter = 0;
+uint16_t s_hxRateHz = 0;
+uint32_t s_hxRateWindowMs = 0;
+bool     s_doneCooldownActive = false;
 
 // Overload auto-retract state
 bool s_overloadRetractPending = false;
@@ -162,6 +168,11 @@ inline bool isTopHeaterEnabled() {
 
 inline bool isBotHeaterEnabled() {
   return s_recipe.heaterMode != HEATER_TOP_ONLY;
+}
+
+inline bool anyEnabledPlatenAboveCooldown() {
+  return (isTopHeaterEnabled() && s_ntcTop.tempC() > DONE_FAN_COOLDOWN_C) ||
+         (isBotHeaterEnabled() && s_ntcBot.tempC() > DONE_FAN_COOLDOWN_C);
 }
 
 inline bool isHxCalibrated() {
@@ -375,6 +386,8 @@ void enterState(FsmState next, uint32_t now, const char* msg) {
       s_regForce.clear();
       s_embossHoldActive = false;
       s_embossHoldStartMs = 0;
+      s_holdOutOfBandConsec = 0;
+      s_holdOutOfBandDir = 0;
       s_adaptStableActive = false;
       s_adaptStableStartMs = 0;
       resetDriveTracking();
@@ -404,12 +417,15 @@ void enterState(FsmState next, uint32_t now, const char* msg) {
       stopMotionSmooth();
       break;
 
-    case STATE_DONE:
+    case STATE_DONE: {
       killHeaters();
-      setFan(false);
+      const bool needCool = anyEnabledPlatenAboveCooldown();
+      s_doneCooldownActive = needCool;
+      setFan(needCool);
       stopMotionSmooth();
       s_cycleActive = false;
       break;
+    }
 
     case STATE_FAULT:
       s_cycleActive = false;
@@ -475,6 +491,12 @@ void triggerManualEstop(uint32_t now) {
 // HX711 Non-Blocking Guarded Polling
 // =============================================================================
 void pollHx711(uint32_t now) {
+  if (now - s_hxRateWindowMs >= 1000UL) {
+    s_hxRateHz = s_hxSampleCounter;
+    s_hxSampleCounter = 0;
+    s_hxRateWindowMs = now;
+  }
+
   const bool readyOutside = s_scale.is_ready();
   if (!readyOutside) {
     if (now - s_lastHxReadyMs > HX711_WATCHDOG_MS) {
@@ -503,6 +525,7 @@ void pollHx711(uint32_t now) {
   s_hxReadyLive = true;
   s_lastHxReadyMs = now;
   s_lastHxRaw = rawSample;
+  ++s_hxSampleCounter;
 
   // Capture unloaded boot zero baseline from first 5 ready HX711 samples
   if (!s_bootHxZeroValid && !s_autoTareActive && !s_manualTareBusy) {
@@ -572,13 +595,29 @@ void pollHx711(uint32_t now) {
   // Display & dF/dt path: EMA (alpha = 0.2) on top of median
   s_forceEmaN = s_forceEma.update(s_forceMedianN);
 
-  // Feed 10 s sliding-window linear regression buffers
-  const float nowSec = static_cast<float>(now) / 1000.0f;
-  s_regForce.push(nowSec, s_forceEmaN);
-  s_regPos.push(nowSec, currentPosMm());
-  s_lastRegPosMs = now;
+  // Debounce hold corrections during EMBOSS hold (require 5 consecutive out-of-band samples)
+  if (s_state == STATE_EMBOSS && s_embossHoldActive) {
+    const float err = s_recipe.targetForceN - s_forceMedianN;
+    if (fabsf(err) > FORCE_EMBOSS_BAND_N) {
+      const int8_t dir = (err > 0.0f) ? 1 : -1;
+      if (dir == s_holdOutOfBandDir) {
+        if (s_holdOutOfBandConsec < 255) {
+          ++s_holdOutOfBandConsec;
+        }
+      } else {
+        s_holdOutOfBandDir = dir;
+        s_holdOutOfBandConsec = 1;
+      }
+    } else {
+      s_holdOutOfBandConsec = 0;
+      s_holdOutOfBandDir = 0;
+    }
+  } else {
+    s_holdOutOfBandConsec = 0;
+    s_holdOutOfBandDir = 0;
+  }
 
-  // Signed Overload Guard: 2 consecutive median samples > 1960 N
+  // Signed Overload Guard: FORCE_OVERLOAD_CONSEC consecutive median samples > 1960 N
   // (Negative stiction tension during DEMOLD_PEEL never triggers overload)
   if (isHxCalibrated() && s_state != STATE_FAULT) {
     if (s_forceMedianN > FORCE_OVERLOAD_N) {
@@ -771,10 +810,11 @@ void handleCommand(const ControlCommand& cmd, uint32_t now) {
       break;
 
     case CMD_SET_FAN:
-      if (s_state != STATE_IDLE) {
-        setStatusMsg("Manual fan toggle only allowed in IDLE");
+      if (s_state != STATE_IDLE && s_state != STATE_DONE) {
+        setStatusMsg("Manual fan toggle only allowed in IDLE or DONE");
         return;
       }
+      s_doneCooldownActive = false;
       setFan(cmd.argBool);
       setStatusMsg(cmd.argBool ? "Cooling fan ON" : "Cooling fan OFF");
       break;
@@ -890,11 +930,12 @@ void pollSerialCli(uint32_t now) {
           cmd.type = CMD_CLEAR_FAULT;
           handleCommand(cmd, now);
         } else if (strcmp(p, "STATUS") == 0 || strcmp(p, "?") == 0) {
-          Serial.printf("[STATUS] state=%s fault=%s top=%.2fC bot=%.2fC pwm=%.1f/%.1f%% F=%.1fN pos=%.3fmm dxdt=%.5f dFdt=%.3f homed=%d lim=%d\n",
+          Serial.printf("[STATUS] state=%s fault=%s top=%.2fC bot=%.2fC pwm=%.1f/%.1f%% F=%.1fN pos=%.3fmm dxdt=%.5f dFdt=%.3f homed=%d lim=%d hx_hz=%u\n",
                         fsmStateToStr(s_state), faultCodeToStr(s_faultCode),
                         s_ntcTop.tempC(), s_ntcBot.tempC(), s_pwmTopPct, s_pwmBotPct,
                         s_forceEmaN, currentPosMm(), s_regPos.slope(), s_regForce.slope(),
-                        s_isHomed ? 1 : 0, isTopLimitTriggered() ? 1 : 0);
+                        s_isHomed ? 1 : 0, isTopLimitTriggered() ? 1 : 0,
+                        static_cast<unsigned>(s_hxRateHz));
         }
       }
     } else if (s_cliLen < CLI_BUF_LEN - 1) {
@@ -1057,13 +1098,22 @@ void applyEmbossForceControl(float targetN) {
     return;
   }
 
-  float speedMmS = EMBOSS_SPEED_SLOW_MM_S;
+  // While holding in EMBOSS, ignore transient glitches (< 5 consecutive out-of-band samples)
+  if (s_state == STATE_EMBOSS && s_embossHoldActive &&
+      s_holdOutOfBandConsec < FORCE_HOLD_DEBOUNCE_CONSEC) {
+    driveTaperedForce(0, 0.0f);
+    return;
+  }
+
+  float speedMmS = EMBOSS_SPEED_FINE_MM_S;
   if (absErr > 200.0f) {
     speedMmS = EMBOSS_SPEED_FAST_MM_S;
-  } else if (absErr >= 50.0f) {
+  } else if (absErr >= 60.0f) {
     speedMmS = EMBOSS_SPEED_MED_MM_S;
-  } else {
+  } else if (absErr >= 25.0f) {
     speedMmS = EMBOSS_SPEED_SLOW_MM_S;
+  } else {
+    speedMmS = EMBOSS_SPEED_FINE_MM_S;
   }
 
   driveTaperedForce((err > 0.0f) ? 1 : -1, speedMmS);
@@ -1275,6 +1325,8 @@ void updateFsm(uint32_t now) {
         if (s_forceMedianN >= (s_recipe.targetForceN - FORCE_EMBOSS_BAND_N)) {
           s_embossHoldActive = true;
           s_embossHoldStartMs = now;
+          s_holdOutOfBandConsec = 0;
+          s_holdOutOfBandDir = 0;
           s_adaptStableActive = false;
           setStatusMsg("EMBOSS: force reached — holding");
         }
@@ -1415,6 +1467,11 @@ void updateFsm(uint32_t now) {
     }
 
     case STATE_DONE:
+      if (s_doneCooldownActive && !anyEnabledPlatenAboveCooldown()) {
+        s_doneCooldownActive = false;
+        setFan(false);
+        setStatusMsg("Cycle DONE — platens cooled <= 45 C, fan OFF");
+      }
       break;
 
     case STATE_FAULT:
@@ -1566,6 +1623,7 @@ void initControlCore1() {
 
   const uint32_t bootNow = millis();
   s_lastHxReadyMs = bootNow;
+  s_hxRateWindowMs = bootNow;
   s_stateEnterMs = bootNow;
   s_lastThermMs = bootNow;
   s_lastPidMs = bootNow;
@@ -1600,10 +1658,12 @@ void controlLoopTick() {
   drainCommandQueue(now);
   pollSerialCli(now);
 
-  // Re-evaluate position regression at 10 Hz even if HX711 is not ready yet
+  // Fixed 10 Hz sliding-window regression (rate-agnostic for 10 Hz or 80 Hz HX711)
   if (now - s_lastRegPosMs >= REGRESSION_SAMPLE_MS) {
     s_lastRegPosMs = now;
-    s_regPos.push(static_cast<float>(now) / 1000.0f, currentPosMm());
+    const float nowSec = static_cast<float>(now) / 1000.0f;
+    s_regPos.push(nowSec, currentPosMm());
+    s_regForce.push(nowSec, s_forceEmaN);
   }
 
   // 4. 1.0 s Thermal PID & runaway guard (gated on healthy, finite, non-faulted state)
